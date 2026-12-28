@@ -583,7 +583,11 @@ private fun openUrlInChromeOrBrowser(context: Context, url: String) {
     val customTabIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         setPackage("com.android.chrome")
-        putExtra("android.support.customtabs.extra.SESSION", null as android.os.IBinder?)
+        putExtras(
+            android.os.Bundle().apply {
+                putBinder("android.support.customtabs.extra.SESSION", null)
+            }
+        )
         putExtra("android.support.customtabs.extra.ENABLE_URLBAR_HIDING", true)
         putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF0F172A.toInt())
     }
