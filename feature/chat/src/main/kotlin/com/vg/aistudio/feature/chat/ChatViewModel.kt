@@ -6,16 +6,21 @@ import com.vg.aistudio.core.database.dao.ChatDao
 import com.vg.aistudio.core.database.dao.LocalModelDao
 import com.vg.aistudio.core.database.entity.ChatMessageEntity
 import com.vg.aistudio.core.database.entity.ChatSessionEntity
+import com.vg.aistudio.core.designsystem.diagnostics.VgDiagnosticsStore
+import com.vg.aistudio.core.network.chat.ChatTurn
+import com.vg.aistudio.core.network.chat.LiveChatResult
+import com.vg.aistudio.core.network.chat.MultiProviderChatClient
 import com.vg.aistudio.core.network.model.ActiveAiConfigStore
 import com.vg.aistudio.core.network.model.AiModelCatalog
+import com.vg.aistudio.core.network.model.AiProviderType
 import com.vg.aistudio.core.network.plugins.VgPluginRegistry
+import com.vg.aistudio.core.security.SecureVault
 import com.vg.aistudio.feature.chat.voice.JarvisCallPhase
 import com.vg.aistudio.feature.chat.voice.VgVoiceEngine
 import com.vg.aistudio.feature.chat.voice.VoiceConfig
 import com.vg.aistudio.feature.chat.voice.VoiceLiveState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +32,7 @@ data class ChatModelOption(
     val id: String,
     val label: String,
     val provider: String,
+    val providerType: AiProviderType = AiProviderType.GEMINI,
     val isLocal: Boolean = false
 )
 
@@ -37,15 +43,19 @@ data class ChatUiItem(
     val isVoice: Boolean = false,
     val attachments: List<ChatAttachment> = emptyList(),
     val handoffTargets: List<MediaHandoffTarget> = emptyList(),
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val retryPrompt: String? = null,
+    val metaLabel: String? = null
 )
 
 data class ChatState(
-    val activeProvider: String = "Gemini",
+    val activeProviderType: AiProviderType = AiProviderType.GEMINI,
+    val activeProvider: String = AiProviderType.GEMINI.displayName,
     val activeModelId: String = "auto",
     val activeModel: String = "Auto — Adapts to your needs",
     val availableModels: List<ChatModelOption> = defaultCloudModels,
-    val systemPrompt: String = "You are VG AI Studio assistant. Be concise, accurate, and never echo raw user prompts.",
+    val conciseModeEnabled: Boolean = false,
+    val systemPrompt: String = "You are VG AI Studio assistant. Be accurate, technical, and respect conversation context.",
     val inputText: String = "",
     val isSending: Boolean = false,
     val isJarvisListening: Boolean = false,
@@ -63,20 +73,21 @@ data class ChatState(
         ChatUiItem(
             id = 1,
             role = "assistant",
-            content = "VG AI Studio ready. Tap Mic or Call Mode for hands-free Jarvis voice with true barge-in, or attach any photo/APK/ZIP/document for AI-first inspection."
+            content = "VG AI Studio ready. Configure an API key in Settings → AI API Keys for live responses, or tap Mic / Call Mode for hands-free voice."
         )
     )
 ) {
     companion object {
         val defaultCloudModels: List<ChatModelOption> =
             AiModelCatalog.referenceProfiles.map {
-                ChatModelOption(it.id, it.displayName, it.provider.displayName)
+                ChatModelOption(it.id, it.displayName, it.provider.displayName, it.provider)
             } + listOf(
-                ChatModelOption("claude-sonnet-4-20250514", "Claude Sonnet 4", "Anthropic Claude"),
-                ChatModelOption("deepseek-reasoner", "DeepSeek R1", "DeepSeek"),
-                ChatModelOption("gpt-4.1-mini", "GPT-4.1 Mini", "OpenAI"),
-                ChatModelOption("openrouter/auto", "OpenRouter Auto", "OpenRouter"),
-                ChatModelOption("custom", "Custom Endpoint", "Custom Endpoint")
+                ChatModelOption("claude-sonnet-4-20250514", "Claude Sonnet 4", "Anthropic Claude", AiProviderType.ANTHROPIC),
+                ChatModelOption("deepseek-reasoner", "DeepSeek R1", "DeepSeek", AiProviderType.DEEPSEEK),
+                ChatModelOption("deepseek-chat", "DeepSeek V3", "DeepSeek", AiProviderType.DEEPSEEK),
+                ChatModelOption("gpt-4.1-mini", "GPT-4.1 Mini", "OpenAI", AiProviderType.OPENAI),
+                ChatModelOption("openrouter/auto", "OpenRouter Auto", "OpenRouter", AiProviderType.OPENROUTER),
+                ChatModelOption("custom", "Custom Endpoint", "Custom Endpoint", AiProviderType.CUSTOM)
             )
     }
 }
@@ -84,6 +95,8 @@ data class ChatState(
 sealed interface ChatIntent {
     data class UpdateInput(val text: String) : ChatIntent
     data object SendMessage : ChatIntent
+    data class RetryMessage(val prompt: String) : ChatIntent
+    data object ToggleConciseMode : ChatIntent
     data object ToggleJarvisVoice : ChatIntent
     data object StartCallMode : ChatIntent
     data object EndCallMode : ChatIntent
@@ -103,10 +116,17 @@ class ChatViewModel @Inject constructor(
     private val localModelDao: LocalModelDao,
     private val voiceEngine: VgVoiceEngine,
     private val activeConfigStore: ActiveAiConfigStore,
-    private val pluginRegistry: VgPluginRegistry
+    private val pluginRegistry: VgPluginRegistry,
+    private val chatClient: MultiProviderChatClient,
+    private val secureVault: SecureVault,
+    private val diagnosticsStore: VgDiagnosticsStore
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(ChatState())
+    private val _state = MutableStateFlow(
+        ChatState(
+            conciseModeEnabled = secureVault.getSecret(SecureVault.KEY_CONCISE_MODE)?.toBooleanStrictOrNull() ?: false
+        )
+    )
     val state: StateFlow<ChatState> = _state.asStateFlow()
 
     val voiceConfig: StateFlow<VoiceConfig> = voiceEngine.config
@@ -118,17 +138,19 @@ class ChatViewModel @Inject constructor(
     private var lastRequestTimestampMs: Long = 0L
 
     init {
-        // Sync active provider/model live from Prompt 2's ActiveAiConfigStore
+        activeConfigStore.setConciseMode(_state.value.conciseModeEnabled)
+
+        // Single StateFlow source of truth synced with Models Hub & Settings
         viewModelScope.launch {
             activeConfigStore.activeConfig.collect { cfg ->
-                if (cfg.appliedAtMs > 0L) {
-                    _state.update {
-                        it.copy(
-                            activeProvider = cfg.provider.displayName,
-                            activeModelId = cfg.modelId,
-                            activeModel = cfg.displayName
-                        )
-                    }
+                _state.update {
+                    it.copy(
+                        activeProviderType = cfg.provider,
+                        activeProvider = cfg.provider.displayName,
+                        activeModelId = cfg.modelId,
+                        activeModel = cfg.displayName,
+                        conciseModeEnabled = cfg.conciseModeEnabled
+                    )
                 }
             }
         }
@@ -139,6 +161,7 @@ class ChatViewModel @Inject constructor(
                         id = "local::${model.id}",
                         label = if (model.isActive) "Local: ${model.name} (Active)" else "Local: ${model.name}",
                         provider = "Local",
+                        providerType = AiProviderType.LOCAL,
                         isLocal = true
                     )
                 }
@@ -170,6 +193,12 @@ class ChatViewModel @Inject constructor(
     fun onIntent(intent: ChatIntent) {
         when (intent) {
             is ChatIntent.UpdateInput -> _state.update { it.copy(inputText = intent.text) }
+            ChatIntent.ToggleConciseMode -> {
+                val next = !_state.value.conciseModeEnabled
+                secureVault.putSecret(SecureVault.KEY_CONCISE_MODE, next.toString())
+                activeConfigStore.setConciseMode(next)
+                _state.update { it.copy(conciseModeEnabled = next) }
+            }
             ChatIntent.ToggleJarvisVoice -> toggleJarvisVoice()
             ChatIntent.StartCallMode -> startCallMode()
             ChatIntent.EndCallMode -> {
@@ -183,11 +212,27 @@ class ChatViewModel @Inject constructor(
                 voiceEngine.stopSpeakingOnly(interrupted = true)
             }
             ChatIntent.DismissVoiceError -> _state.update { it.copy(voiceError = null) }
-            is ChatIntent.SelectModelOption -> _state.update {
-                it.copy(
-                    activeProvider = intent.option.provider,
-                    activeModelId = intent.option.id,
-                    activeModel = intent.option.label
+            is ChatIntent.SelectModelOption -> {
+                val providerType = intent.option.providerType
+                val baseUrl = if (providerType == AiProviderType.CUSTOM) {
+                    secureVault.getSecret(SecureVault.KEY_CUSTOM_BASE_URL).orEmpty().ifBlank { providerType.defaultBaseUrl }
+                } else {
+                    providerType.defaultBaseUrl
+                }
+                // Persist & broadcast immediately so Models Hub, Settings & Chat stay strictly synced (Bug #3)
+                when (providerType) {
+                    AiProviderType.OPENROUTER -> secureVault.putSecret(SecureVault.KEY_OPENROUTER_MODEL_ID, intent.option.id)
+                    AiProviderType.CUSTOM -> secureVault.putSecret(SecureVault.KEY_CUSTOM_MODEL_NAME, intent.option.id)
+                    AiProviderType.LOCAL -> Unit
+                    else -> secureVault.putSecret("${SecureVault.KEY_MODEL_PREFIX}${providerType.name}", intent.option.id)
+                }
+                activeConfigStore.applyConfig(
+                    provider = providerType,
+                    modelId = intent.option.id,
+                    displayName = intent.option.label,
+                    baseUrl = baseUrl,
+                    autoModeEnabled = intent.option.id == "auto",
+                    conciseModeEnabled = _state.value.conciseModeEnabled
                 )
             }
             is ChatIntent.AttachMedia -> _state.update {
@@ -199,12 +244,11 @@ class ChatViewModel @Inject constructor(
             }
             is ChatIntent.TriggerHandoff -> {
                 _state.update {
-                    it.copy(
-                        lastHandoffNotice = "Audited handoff queued → ${intent.target.label} (from AI inspection)"
-                    )
+                    it.copy(lastHandoffNotice = "Audited handoff queued → ${intent.target.label} (from AI inspection)")
                 }
             }
-            ChatIntent.SendMessage -> sendMessage(_state.value.inputText, fromVoice = false)
+            is ChatIntent.RetryMessage -> sendMessage(intent.prompt, fromVoice = false, isRetry = true)
+            ChatIntent.SendMessage -> sendMessage(_state.value.inputText, fromVoice = false, isRetry = false)
         }
     }
 
@@ -214,7 +258,7 @@ class ChatViewModel @Inject constructor(
             voiceEngine.stopListening()
         } else {
             voiceEngine.startListening(
-                onTranscript = { spoken -> sendMessage(spoken, fromVoice = true) },
+                onTranscript = { spoken -> sendMessage(spoken, fromVoice = true, isRetry = false) },
                 onBargeIn = { activeResponseJob?.cancel() }
             )
         }
@@ -222,28 +266,39 @@ class ChatViewModel @Inject constructor(
 
     private fun startCallMode() {
         voiceEngine.startCallMode(
-            onTranscript = { spoken -> sendMessage(spoken, fromVoice = true) },
+            onTranscript = { spoken -> sendMessage(spoken, fromVoice = true, isRetry = false) },
             onBargeIn = { activeResponseJob?.cancel() }
         )
     }
 
-    private fun sendMessage(rawText: String, fromVoice: Boolean) {
-        val currentAttachments = _state.value.attachments
-        val text = rawText.trim()
+    private fun apiKeyFor(provider: AiProviderType): String = when (provider) {
+        AiProviderType.GEMINI -> secureVault.getSecret(SecureVault.KEY_GEMINI_API)
+        AiProviderType.ANTHROPIC -> secureVault.getSecret(SecureVault.KEY_ANTHROPIC_API)
+        AiProviderType.DEEPSEEK -> secureVault.getSecret(SecureVault.KEY_DEEPSEEK_API)
+        AiProviderType.OPENAI -> secureVault.getSecret(SecureVault.KEY_OPENAI_API)
+        AiProviderType.GROQ -> secureVault.getSecret(SecureVault.KEY_GROQ_API)
+        AiProviderType.OPENROUTER -> secureVault.getSecret(SecureVault.KEY_OPENROUTER_API)
+        AiProviderType.MISTRAL -> secureVault.getSecret(SecureVault.KEY_MISTRAL_API)
+        AiProviderType.XAI -> secureVault.getSecret(SecureVault.KEY_XAI_API)
+        AiProviderType.CUSTOM -> secureVault.getSecret(SecureVault.KEY_CUSTOM_API)
+        AiProviderType.LOCAL -> null
+    }.orEmpty()
 
-        // Allow Photo+Keyword AND Photo-only submission cleanly (Bug #14)
+    private fun sendMessage(rawText: String, fromVoice: Boolean, isRetry: Boolean) {
+        val currentAttachments = if (isRetry) emptyList() else _state.value.attachments
+        val text = rawText.trim()
         if (text.isEmpty() && currentAttachments.isEmpty()) return
 
-        // Deterministic request deduplication (prevents accidental double-taps / runaway echo loops)
-        val fingerprint = "${text}|${currentAttachments.joinToString(",") { it.uriString }}"
+        // Deterministic deduplication (skip when user explicitly taps Retry)
+        val fingerprint = "$text|${currentAttachments.joinToString(",") { it.uriString }}"
         val now = System.currentTimeMillis()
-        if (fingerprint == lastRequestFingerprint && (now - lastRequestTimestampMs) < 900L) {
+        if (!isRetry && fingerprint == lastRequestFingerprint && (now - lastRequestTimestampMs) < 900L) {
             return
         }
         lastRequestFingerprint = fingerprint
         lastRequestTimestampMs = now
 
-        // Cancel any stale in-flight assistant stream/job
+        // Cancel any stale in-flight turn immediately
         activeResponseJob?.cancel()
         if (voiceEngine.liveState.value.isSpeaking) {
             voiceEngine.stopSpeakingOnly(interrupted = true)
@@ -255,6 +310,20 @@ class ChatViewModel @Inject constructor(
             else -> "Analyze ${currentAttachments.size} attached file(s)"
         }
 
+        val mediaAnalysis = if (currentAttachments.isNotEmpty()) {
+            MediaFirstRouter.analyzeBeforeRouting(
+                attachments = currentAttachments,
+                userKeyword = text,
+                rawPassThrough = _state.value.rawPassThroughEnabled
+            )
+        } else null
+
+        val promptForApi = if (mediaAnalysis != null) {
+            "${mediaAnalysis.summary}\n\nUser request: ${text.ifBlank { "Inspect and summarize this attachment." }}"
+        } else {
+            displayUserText
+        }
+
         val userItem = ChatUiItem(
             id = System.nanoTime(),
             role = "user",
@@ -263,16 +332,32 @@ class ChatViewModel @Inject constructor(
             attachments = currentAttachments
         )
 
-        val snapshotProvider = _state.value.activeProvider
-        val snapshotModel = _state.value.activeModel
-        val snapshotRawPass = _state.value.rawPassThroughEnabled
+        val snapshotCfg = activeConfigStore.activeConfig.value
+        val provider = snapshotCfg.provider
+        val requestedModelId = snapshotCfg.modelId
+        val conciseOn = _state.value.conciseModeEnabled
+        val effectiveSystemPrompt = buildString {
+            append(_state.value.systemPrompt)
+            append(" Enabled plugin tools: ")
+            append(pluginRegistry.discoverEnabledTools().size)
+            append(".")
+            if (conciseOn) {
+                append(" CONCISE MODE: Skip greetings, model-name repetition, and filler. Return direct answers, diffs, or code first.")
+            }
+        }
+
+        // Preserve proper role ordering (exclude error bubbles and initial welcome banner)
+        val historyTurns = _state.value.messages
+            .filter { !it.isError && it.id != 1L && (it.role == "user" || it.role == "assistant") }
+            .takeLast(12)
+            .map { ChatTurn(it.role, it.content) } + ChatTurn("user", promptForApi)
 
         _state.update {
             it.copy(
-                inputText = if (fromVoice) it.inputText else "",
-                attachments = if (fromVoice) it.attachments else emptyList(),
+                inputText = if (fromVoice || isRetry) it.inputText else "",
+                attachments = if (fromVoice || isRetry) it.attachments else emptyList(),
                 isSending = true,
-                messages = it.messages + userItem
+                messages = if (isRetry) it.messages else it.messages + userItem
             )
         }
         if (fromVoice || _state.value.isCallModeActive) {
@@ -280,96 +365,87 @@ class ChatViewModel @Inject constructor(
         }
 
         activeResponseJob = viewModelScope.launch {
-            // Brief yield so barge-in / rapid cancel can preempt cleanly
-            delay(120)
+            val apiKey = apiKeyFor(provider)
+            val customBaseUrl = if (provider == AiProviderType.CUSTOM) {
+                secureVault.getSecret(SecureVault.KEY_CUSTOM_BASE_URL)
+            } else null
 
-            val mediaAnalysis = if (currentAttachments.isNotEmpty()) {
-                MediaFirstRouter.analyzeBeforeRouting(
-                    attachments = currentAttachments,
-                    userKeyword = text,
-                    rawPassThrough = snapshotRawPass
-                )
-            } else {
-                null
-            }
-
-            // Produce structured, non-echo assistant response honoring role separation
-            val replyText = buildAssistantResponse(
-                provider = snapshotProvider,
-                model = snapshotModel,
-                userPrompt = text,
-                mediaAnalysis = mediaAnalysis
+            val result = chatClient.sendChat(
+                provider = provider,
+                apiKey = apiKey,
+                requestedModelId = requestedModelId,
+                systemPrompt = effectiveSystemPrompt,
+                turns = historyTurns,
+                customBaseUrl = customBaseUrl
             )
 
-            val replyItem = ChatUiItem(
-                id = System.nanoTime() + 1,
-                role = "assistant",
-                content = replyText,
-                handoffTargets = mediaAnalysis?.recommendedHandoffs.orEmpty()
-            )
+            when (result) {
+                is LiveChatResult.Success -> {
+                    diagnosticsStore.clearErrorsForSource("Chat:${provider.name}")
+                    activeConfigStore.updateLatency(provider, result.latencyMs)
+                    val replyItem = ChatUiItem(
+                        id = System.nanoTime() + 1,
+                        role = "assistant",
+                        content = result.text,
+                        handoffTargets = mediaAnalysis?.recommendedHandoffs.orEmpty(),
+                        metaLabel = "${result.provider.displayName} • ${result.resolvedModelId} • ${result.latencyMs}ms"
+                    )
+                    _state.update { it.copy(isSending = false, messages = it.messages + replyItem) }
+                    if (fromVoice || _state.value.isCallModeActive || voiceEngine.config.value.autoSpeakReplies) {
+                        voiceEngine.speak(result.text)
+                    }
+                    persistTurn(displayUserText, result.text, fromVoice, provider.displayName, result.resolvedModelId)
+                }
+                is LiveChatResult.Failure -> {
+                    // NO MOCK/FALLBACK REPLIES! Surface exact HTTP status, reason & retry action.
+                    val codeLabel = result.httpCode?.let { "HTTP $it" } ?: "Network/Config Error"
+                    val telemetry = buildString {
+                        append("[${result.provider.displayName} • ${result.resolvedModelId} • $codeLabel • ${result.latencyMs}ms] ")
+                        append(result.message)
+                        result.truncatedBody?.let { append(" | Body: $it") }
+                    }
+                    diagnosticsStore.recordError("Chat:${provider.name}", telemetry)
 
-            _state.update {
-                it.copy(
-                    isSending = false,
-                    messages = it.messages + replyItem
-                )
+                    val errorText = buildString {
+                        append(result.message)
+                        result.truncatedBody?.let { append("\nDetails: $it") }
+                    }
+                    val errorItem = ChatUiItem(
+                        id = System.nanoTime() + 1,
+                        role = "assistant",
+                        content = errorText,
+                        isError = true,
+                        retryPrompt = displayUserText,
+                        metaLabel = "${result.provider.displayName} • ${result.resolvedModelId} • $codeLabel"
+                    )
+                    _state.update { it.copy(isSending = false, messages = it.messages + errorItem) }
+                }
             }
+        }
+    }
 
-            if (fromVoice || _state.value.isCallModeActive || voiceEngine.config.value.autoSpeakReplies) {
-                voiceEngine.speak(replyText)
-            }
-
-            // Persist both user & assistant turns with strict role separation
+    private suspend fun persistTurn(
+        userText: String,
+        assistantText: String,
+        fromVoice: Boolean,
+        providerName: String,
+        modelId: String
+    ) {
+        runCatching {
             val sessionId = currentSessionId ?: chatDao.insertSession(
                 ChatSessionEntity(
-                    title = displayUserText.take(40),
-                    providerId = snapshotProvider,
-                    modelId = snapshotModel
+                    title = userText.take(40),
+                    providerId = providerName,
+                    modelId = modelId
                 )
             ).also { currentSessionId = it }
 
             chatDao.insertMessage(
-                ChatMessageEntity(
-                    sessionId = sessionId,
-                    role = "user",
-                    content = displayUserText,
-                    isVoiceTranscript = fromVoice
-                )
+                ChatMessageEntity(sessionId = sessionId, role = "user", content = userText, isVoiceTranscript = fromVoice)
             )
             chatDao.insertMessage(
-                ChatMessageEntity(
-                    sessionId = sessionId,
-                    role = "assistant",
-                    content = replyText,
-                    isVoiceTranscript = false
-                )
+                ChatMessageEntity(sessionId = sessionId, role = "assistant", content = assistantText, isVoiceTranscript = false)
             )
-        }
-    }
-
-    private fun buildAssistantResponse(
-        provider: String,
-        model: String,
-        userPrompt: String,
-        mediaAnalysis: MediaAnalysisResult?
-    ): String {
-        if (mediaAnalysis != null) {
-            val handoffs = if (mediaAnalysis.recommendedHandoffs.isNotEmpty()) {
-                "\nRecommended handoffs: ${mediaAnalysis.recommendedHandoffs.joinToString(" • ") { it.label }}"
-            } else ""
-            return "[$provider • $model]\n${mediaAnalysis.summary}$handoffs"
-        }
-
-        val lower = userPrompt.lowercase()
-        return when {
-            lower == "hi" || lower == "hello" || lower == "namaste" ->
-                "Hello! $model is ready. Ask a coding question, start Jarvis Call Mode, or attach a file/screenshot for AI inspection."
-            "status" in lower || "ping" in lower -> {
-                val toolsCount = pluginRegistry.discoverEnabledTools().size
-                "Active route: $provider / $model. Voice engine: ${_state.value.activeVoiceName}. Enabled plugin tools: $toolsCount. Zero-login local vault active."
-            }
-            else ->
-                "[$provider • $model] Ready to process your request under role-separated system context. Connect a verified API key in Settings → AI API Keys for live cloud streaming, or activate a local model in Local Flasher."
         }
     }
 }

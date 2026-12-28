@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AttachFile
@@ -35,7 +36,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -225,6 +225,24 @@ fun ChatScreen(
                     }
                 }
             }
+            // Concise / No-Fluff Mode Toggle Pill (Upgrade #15)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (state.conciseModeEnabled) palette.statusSuccess.copy(alpha = 0.22f)
+                        else palette.textMuted.copy(alpha = 0.16f)
+                    )
+                    .clickable { viewModel.onIntent(ChatIntent.ToggleConciseMode) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (state.conciseModeEnabled) "Concise ON" else "Concise",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (state.conciseModeEnabled) palette.statusSuccess else palette.textSecondary
+                )
+            }
         }
 
         // Live Jarvis Call Control Strip
@@ -250,7 +268,7 @@ fun ChatScreen(
                     }
                     IconButton(onClick = { viewModel.onIntent(ChatIntent.ToggleSpeakerphone) }) {
                         Icon(
-                            imageVector = if (state.speakerphoneEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
+                            imageVector = if (state.speakerphoneEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
                             contentDescription = "Toggle Speakerphone",
                             tint = if (state.speakerphoneEnabled) palette.statusSuccess else palette.statusWarning
                         )
@@ -304,7 +322,11 @@ fun ChatScreen(
                 ) {
                     VgGlassCard(
                         modifier = Modifier.fillMaxWidth(0.90f),
-                        borderColor = if (isUser) palette.primary.copy(alpha = 0.55f) else null
+                        borderColor = when {
+                            msg.isError -> palette.statusError.copy(alpha = 0.70f)
+                            isUser -> palette.primary.copy(alpha = 0.55f)
+                            else -> null
+                        }
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -315,12 +337,18 @@ fun ChatScreen(
                                 text = when {
                                     isUser && msg.isVoice -> "You (Voice)"
                                     isUser -> "You"
+                                    msg.isError -> msg.metaLabel ?: "API Error"
+                                    msg.metaLabel != null -> msg.metaLabel
                                     else -> "VG Studio • ${state.activeVoiceName}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isUser) palette.primary else palette.secondary
+                                color = when {
+                                    msg.isError -> palette.statusError
+                                    isUser -> palette.primary
+                                    else -> palette.secondary
+                                }
                             )
-                            if (!isUser) {
+                            if (!isUser && !msg.isError) {
                                 IconButton(
                                     onClick = { viewModel.onIntent(ChatIntent.SpeakMessage(msg.content)) },
                                     modifier = Modifier.size(24.dp)
@@ -349,8 +377,24 @@ fun ChatScreen(
                         Text(
                             text = msg.content,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = palette.textPrimary
+                            color = if (msg.isError) palette.statusError else palette.textPrimary
                         )
+                        if (msg.isError && msg.retryPrompt != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(palette.statusWarning.copy(alpha = 0.20f))
+                                    .clickable { viewModel.onIntent(ChatIntent.RetryMessage(msg.retryPrompt)) }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "Retry Request",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = palette.statusWarning
+                                )
+                            }
+                        }
                         // Explicit auditable handoff chips from AI Media-First inspection
                         if (msg.handoffTargets.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(8.dp))

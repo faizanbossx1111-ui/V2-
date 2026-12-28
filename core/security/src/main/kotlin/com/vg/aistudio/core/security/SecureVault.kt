@@ -86,5 +86,6 @@ class SecureVault @Inject constructor(
         const val KEY_ANTIGRAVITY_SDK_TOKEN = "antigravity_sdk_token"
         const val KEY_ANTIGRAVITY_SDK_ENDPOINT = "antigravity_sdk_endpoint"
         const val KEY_PLUGIN_ENABLED_PREFIX = "plugin_enabled_"
+        const val KEY_CONCISE_MODE = "chat_concise_mode_enabled"
     }
 }

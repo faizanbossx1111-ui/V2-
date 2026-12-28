@@ -9,17 +9,18 @@ import javax.inject.Singleton
 data class ActiveAiConfig(
     val provider: AiProviderType = AiProviderType.GEMINI,
     val modelId: String = "auto",
-    val displayName: String = "Auto",
+    val displayName: String = "Auto — Adapts to your needs",
     val baseUrl: String = AiProviderType.GEMINI.defaultBaseUrl,
     val autoModeEnabled: Boolean = true,
+    val conciseModeEnabled: Boolean = false,
     val latencyMs: Long? = null,
     val appliedAtMs: Long = 0L
 )
 
 /**
- * Single real-time broadcast store for the active provider, model, and endpoint.
- * Updated immediately when the user taps "Save & Apply Configuration" so Chat,
- * Voice/Jarvis, and Actions reflect changes without an app restart.
+ * Single real-time broadcast store for the active provider, model, endpoint, and Concise Mode.
+ * Updated immediately when the user selects or saves a model so Chat, Models Hub,
+ * Voice/Jarvis, and Actions stay strictly in sync without an app restart.
  * Works completely without Firebase.
  */
 @Singleton
@@ -33,6 +34,7 @@ class ActiveAiConfigStore @Inject constructor() {
         displayName: String = modelId,
         baseUrl: String = provider.defaultBaseUrl,
         autoModeEnabled: Boolean = false,
+        conciseModeEnabled: Boolean = _activeConfig.value.conciseModeEnabled,
         latencyMs: Long? = null
     ) {
         _activeConfig.value = ActiveAiConfig(
@@ -41,9 +43,14 @@ class ActiveAiConfigStore @Inject constructor() {
             displayName = displayName.ifBlank { modelId.ifBlank { "Auto" } },
             baseUrl = baseUrl.ifBlank { provider.defaultBaseUrl },
             autoModeEnabled = autoModeEnabled,
+            conciseModeEnabled = conciseModeEnabled,
             latencyMs = latencyMs,
             appliedAtMs = System.currentTimeMillis()
         )
+    }
+
+    fun setConciseMode(enabled: Boolean) {
+        _activeConfig.value = _activeConfig.value.copy(conciseModeEnabled = enabled)
     }
 
     fun updateLatency(provider: AiProviderType, latencyMs: Long) {
