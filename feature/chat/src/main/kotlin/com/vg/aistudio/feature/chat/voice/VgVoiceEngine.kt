@@ -48,6 +48,8 @@ class VgVoiceEngine @Inject constructor(
     private var transcriptCallback: ((String) -> Unit)? = null
     private var bargeInCallback: (() -> Unit)? = null
     private var activeUtteranceId: String? = null
+    private var busyRetryCount: Int = 0
+    private var pendingRetryRunnable: Runnable? = null
 
     private val _config = MutableStateFlow(loadSavedConfig())
     val config: StateFlow<VoiceConfig> = _config.asStateFlow()
@@ -144,7 +146,7 @@ class VgVoiceEngine @Inject constructor(
                                 it.copy(
                                     isSpeaking = false,
                                     rmsLevel = 0f,
-                                    callPhase = JarvisCallPhase.STANDBY,
+                                    callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                                     errorMessage = "TTS playback failed — check installed voice packs."
                                 )
                             }
@@ -164,6 +166,7 @@ class VgVoiceEngine @Inject constructor(
                     _liveState.update {
                         it.copy(
                             isTtsReady = false,
+                            callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                             statusMessage = "TTS engine unavailable on this device",
                             errorMessage = "No TTS engine responded. Install or enable Google Speech Services."
                         )
@@ -174,6 +177,7 @@ class VgVoiceEngine @Inject constructor(
             _liveState.update {
                 it.copy(
                     isTtsReady = false,
+                    callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                     errorMessage = ex.message ?: "Unable to initialize TTS engine."
                 )
             }
@@ -341,19 +345,38 @@ class VgVoiceEngine @Inject constructor(
                 else -> Locale.forLanguageTag(cfg.language.localeTag)
             }
             val langResult = engine.setLanguage(targetLocale)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val localeFellBack = langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED
+            val effectiveLocale = if (localeFellBack) {
                 engine.setLanguage(Locale.ENGLISH)
+                Locale.ENGLISH
+            } else {
+                targetLocale
             }
 
-            val matchingVoice = findBestVoice(engine.voices, cfg.selectedProfile, targetLocale)
+            val matchingVoice = findBestVoice(engine.voices, cfg.selectedProfile, effectiveLocale)
             if (matchingVoice != null) {
                 engine.voice = matchingVoice
-                _liveState.update { it.copy(activeVoiceName = matchingVoice.name) }
+                val personaMismatch = cfg.selectedProfile.preferredKeywords.none { it in matchingVoice.name.lowercase() }
+                val statusMsg = when {
+                    localeFellBack -> "${cfg.language.displayName} pack missing — using ${matchingVoice.name} (${effectiveLocale.toLanguageTag()})"
+                    personaMismatch -> "${cfg.selectedProfile.displayName}: closest installed voice ${matchingVoice.name}"
+                    else -> "${cfg.selectedProfile.displayName} active (${matchingVoice.name})"
+                }
+                _liveState.update {
+                    it.copy(
+                        activeVoiceName = matchingVoice.name,
+                        statusMessage = statusMsg
+                    )
+                }
             } else {
                 _liveState.update {
                     it.copy(
-                        activeVoiceName = "Fallback (${targetLocale.toLanguageTag()})",
-                        statusMessage = "Exact voice pack not installed — tuned fallback active"
+                        activeVoiceName = "${cfg.selectedProfile.displayName} (Fallback ${effectiveLocale.toLanguageTag()})",
+                        statusMessage = if (localeFellBack) {
+                            "${cfg.language.displayName} pack missing — tuned English fallback active"
+                        } else {
+                            "Exact ${cfg.selectedProfile.displayName} voice pack not installed — tuned fallback active"
+                        }
                     )
                 }
             }
@@ -383,7 +406,10 @@ class VgVoiceEngine @Inject constructor(
         val engine = tts
         if (engine == null || !_liveState.value.isTtsReady) {
             _liveState.update {
-                it.copy(errorMessage = "TTS engine is not ready yet. Check device speech settings.")
+                it.copy(
+                    callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
+                    errorMessage = "TTS engine is not ready yet. Check device speech settings."
+                )
             }
             return
         }
@@ -407,6 +433,8 @@ class VgVoiceEngine @Inject constructor(
     }
 
     fun stopAll() {
+        cancelPendingRetry()
+        busyRetryCount = 0
         activeUtteranceId = null
         runCatching { tts?.stop() }
         abandonAudioFocus()
@@ -418,6 +446,31 @@ class VgVoiceEngine @Inject constructor(
                 callPhase = if (it.isCallModeActive) JarvisCallPhase.INTERRUPTED else JarvisCallPhase.STANDBY,
                 rmsLevel = 0f
             )
+        }
+    }
+
+    /**
+     * Deterministic lifecycle cleanup for Activity onStop/onPause or ViewModel onCleared.
+     * Prevents stuck "Speech client busy" states and leaked audio focus/recorder handles.
+     */
+    fun releaseResources() {
+        cancelPendingRetry()
+        busyRetryCount = 0
+        activeUtteranceId = null
+        transcriptCallback = null
+        bargeInCallback = null
+        runCatching { tts?.stop() }
+        abandonAudioFocus()
+        mainHandler.post {
+            resetSpeechRecognizer()
+            _liveState.update {
+                it.copy(
+                    isListening = false,
+                    isSpeaking = false,
+                    rmsLevel = 0f,
+                    callPhase = JarvisCallPhase.STANDBY
+                )
+            }
         }
     }
 
@@ -434,18 +487,25 @@ class VgVoiceEngine @Inject constructor(
         }
     }
 
+    private fun cancelPendingRetry() {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
+    }
+
     fun startListening(
         onTranscript: (String) -> Unit,
         onBargeIn: (() -> Unit)? = null
     ) {
+        cancelPendingRetry()
         transcriptCallback = onTranscript
         if (onBargeIn != null) bargeInCallback = onBargeIn
 
         if (!hasRecordAudioPermission()) {
+            busyRetryCount = 0
             _liveState.update {
                 it.copy(
                     isListening = false,
-                    callPhase = JarvisCallPhase.STANDBY,
+                    callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                     errorMessage = "Microphone permission required. Tap Mic or grant access in All Permissions."
                 )
             }
@@ -460,88 +520,118 @@ class VgVoiceEngine @Inject constructor(
 
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                busyRetryCount = 0
                 _liveState.update {
                     it.copy(
                         isListening = false,
-                        callPhase = JarvisCallPhase.STANDBY,
+                        callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                         errorMessage = "Speech recognition service unavailable on this device."
                     )
                 }
                 return@post
             }
 
-            if (speechRecognizer == null) {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-                    setRecognitionListener(object : RecognitionListener {
-                        override fun onReadyForSpeech(params: Bundle?) {
+            // Always start from a clean recognizer instance to prevent stale ERROR_CLIENT/BUSY
+            resetSpeechRecognizer()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        busyRetryCount = 0
+                        _liveState.update {
+                            it.copy(
+                                isListening = true,
+                                callPhase = JarvisCallPhase.LISTENING,
+                                statusMessage = "Listening…",
+                                errorMessage = null
+                            )
+                        }
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        if (_liveState.value.isSpeaking) {
+                            stopSpeakingOnly(interrupted = true)
+                            bargeInCallback?.invoke()
+                        }
+                    }
+
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1f)
+                        _liveState.update { it.copy(rmsLevel = normalized) }
+                    }
+
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() {
+                        _liveState.update { it.copy(isListening = false, rmsLevel = 0f) }
+                    }
+
+                    override fun onError(error: Int) {
+                        val readable = describeSpeechError(error)
+                        val isBusyOrClient = error == SpeechRecognizer.ERROR_CLIENT ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                        val isFatalMicError = error == SpeechRecognizer.ERROR_AUDIO ||
+                            error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+
+                        // Always destroy recognizer on turn error so next tap never hits stuck client
+                        resetSpeechRecognizer()
+
+                        if (isBusyOrClient && busyRetryCount < MAX_BUSY_RETRIES && transcriptCallback != null) {
+                            busyRetryCount += 1
                             _liveState.update {
                                 it.copy(
-                                    isListening = true,
-                                    callPhase = JarvisCallPhase.LISTENING,
-                                    statusMessage = "Listening…",
+                                    isListening = false,
+                                    rmsLevel = 0f,
+                                    statusMessage = "Speech client busy — retrying automatically ($busyRetryCount/$MAX_BUSY_RETRIES)…",
                                     errorMessage = null
                                 )
                             }
-                        }
-
-                        override fun onBeginningOfSpeech() {
-                            if (_liveState.value.isSpeaking) {
-                                stopSpeakingOnly(interrupted = true)
-                                bargeInCallback?.invoke()
+                            val retry = Runnable {
+                                pendingRetryRunnable = null
+                                val cb = transcriptCallback ?: return@Runnable
+                                startListening(cb, bargeInCallback)
                             }
+                            pendingRetryRunnable = retry
+                            mainHandler.postDelayed(retry, BUSY_RETRY_DELAY_MS)
+                            return
                         }
 
-                        override fun onRmsChanged(rmsdB: Float) {
-                            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1f)
-                            _liveState.update { it.copy(rmsLevel = normalized) }
+                        busyRetryCount = 0
+                        _liveState.update {
+                            it.copy(
+                                isListening = false,
+                                rmsLevel = 0f,
+                                callPhase = when {
+                                    (isFatalMicError || isBusyOrClient) && it.isCallModeActive -> JarvisCallPhase.ERROR
+                                    it.isCallModeActive -> JarvisCallPhase.INTERRUPTED
+                                    else -> JarvisCallPhase.STANDBY
+                                },
+                                statusMessage = readable,
+                                errorMessage = if (error == SpeechRecognizer.ERROR_NO_MATCH) null else readable
+                            )
                         }
+                    }
 
-                        override fun onBufferReceived(buffer: ByteArray?) = Unit
-                        override fun onEndOfSpeech() {
-                            _liveState.update { it.copy(isListening = false, rmsLevel = 0f) }
+                    override fun onResults(results: Bundle?) {
+                        busyRetryCount = 0
+                        val spoken = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                        resetSpeechRecognizer()
+                        _liveState.update {
+                            it.copy(
+                                isListening = false,
+                                rmsLevel = 0f,
+                                lastTranscript = spoken,
+                                callPhase = if (!spoken.isNullOrBlank()) JarvisCallPhase.THINKING else JarvisCallPhase.STANDBY
+                            )
                         }
-
-                        override fun onError(error: Int) {
-                            val readable = describeSpeechError(error)
-                            // Destroy poisoned recognizer instance on mic/screen-recorder lock contention (Bug #6)
-                            if (error == SpeechRecognizer.ERROR_AUDIO ||
-                                error == SpeechRecognizer.ERROR_CLIENT ||
-                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                            ) {
-                                resetSpeechRecognizer()
-                            }
-                            _liveState.update {
-                                it.copy(
-                                    isListening = false,
-                                    rmsLevel = 0f,
-                                    callPhase = if (it.isCallModeActive) JarvisCallPhase.INTERRUPTED else JarvisCallPhase.STANDBY,
-                                    statusMessage = readable,
-                                    errorMessage = if (error == SpeechRecognizer.ERROR_NO_MATCH) null else readable
-                                )
-                            }
+                        if (!spoken.isNullOrBlank()) {
+                            transcriptCallback?.invoke(spoken)
                         }
+                    }
 
-                        override fun onResults(results: Bundle?) {
-                            val spoken = results
-                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                ?.firstOrNull()
-                            _liveState.update {
-                                it.copy(
-                                    isListening = false,
-                                    rmsLevel = 0f,
-                                    lastTranscript = spoken,
-                                    callPhase = if (!spoken.isNullOrBlank()) JarvisCallPhase.THINKING else JarvisCallPhase.STANDBY
-                                )
-                            }
-                            if (!spoken.isNullOrBlank()) {
-                                transcriptCallback?.invoke(spoken)
-                            }
-                        }
-
-                        override fun onPartialResults(partialResults: Bundle?) = Unit
-                        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-                    })
-                }
+                    override fun onPartialResults(partialResults: Bundle?) = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                })
             }
 
             val langTag = when (_config.value.language) {
@@ -555,10 +645,11 @@ class VgVoiceEngine @Inject constructor(
             }
             runCatching { speechRecognizer?.startListening(intent) }
                 .onFailure { ex ->
+                    resetSpeechRecognizer()
                     _liveState.update {
                         it.copy(
                             isListening = false,
-                            callPhase = JarvisCallPhase.STANDBY,
+                            callPhase = if (it.isCallModeActive) JarvisCallPhase.ERROR else JarvisCallPhase.STANDBY,
                             errorMessage = ex.message ?: "Mic start failed — check audio focus or screen recorder."
                         )
                     }
@@ -567,8 +658,10 @@ class VgVoiceEngine @Inject constructor(
     }
 
     fun stopListening() {
+        cancelPendingRetry()
         mainHandler.post {
             runCatching { speechRecognizer?.stopListening() }
+            resetSpeechRecognizer()
             _liveState.update { it.copy(isListening = false, rmsLevel = 0f) }
         }
     }
@@ -583,7 +676,7 @@ class VgVoiceEngine @Inject constructor(
 
     private fun describeSpeechError(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — another app or recorder may hold the mic."
-        SpeechRecognizer.ERROR_CLIENT -> "Speech client busy — tap Mic again."
+        SpeechRecognizer.ERROR_CLIENT -> "Speech client busy — close any recorder using the mic and tap Mic again."
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
         SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected — tap Mic to speak again."
@@ -593,6 +686,8 @@ class VgVoiceEngine @Inject constructor(
     }
 
     companion object {
+        private const val MAX_BUSY_RETRIES = 1
+        private const val BUSY_RETRY_DELAY_MS = 350L
         private const val KEY_PROFILE = "voice_profile_id"
         private const val KEY_LANGUAGE = "voice_language_id"
         private const val KEY_PITCH = "voice_pitch"

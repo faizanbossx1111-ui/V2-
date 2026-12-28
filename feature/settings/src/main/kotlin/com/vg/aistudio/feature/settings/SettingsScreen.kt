@@ -1,6 +1,11 @@
 package com.vg.aistudio.feature.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,6 +26,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
@@ -29,6 +35,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
@@ -44,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -58,6 +66,9 @@ import com.vg.aistudio.core.designsystem.theme.LocalVgPalette
 import com.vg.aistudio.core.designsystem.theme.VgThemePalette
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.StateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.inject.Inject
 
 @HiltViewModel
@@ -69,6 +80,62 @@ class SettingsDiagnosticsViewModel @Inject constructor(
     fun clearErrors() {
         diagnosticsStore.clearAllErrors()
     }
+
+    fun clearResolved() {
+        diagnosticsStore.clearResolved()
+    }
+
+    fun clearBuildSnapshots() {
+        diagnosticsStore.clearBuildSnapshots()
+    }
+
+    fun buildReportText(snapshot: VgDiagnosticsSnapshot): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        return buildString {
+            appendLine("VG AI Studio Diagnostics Report")
+            appendLine("Generated: ${fmt.format(Date())}")
+            appendLine("Live Runtime Errors: ${snapshot.errorCount}")
+            appendLine("Build Log Snapshots: ${snapshot.buildSnapshotCount}")
+            appendLine()
+            if (snapshot.liveRuntimeErrors.isNotEmpty()) {
+                appendLine("=== LIVE RUNTIME ERRORS ===")
+                snapshot.liveRuntimeErrors.forEach {
+                    appendLine("[${fmt.format(Date(it.timestampMs))}] [${it.source}] ${it.message}")
+                }
+                appendLine()
+            }
+            if (snapshot.buildSnapshotErrors.isNotEmpty()) {
+                appendLine("=== BUILD LOG SNAPSHOTS ===")
+                snapshot.buildSnapshotErrors.forEach {
+                    appendLine("[${fmt.format(Date(it.timestampMs))}] [${it.source}] ${it.message}")
+                }
+            }
+            if (snapshot.liveRuntimeErrors.isEmpty() && snapshot.buildSnapshotErrors.isEmpty()) {
+                appendLine("All systems healthy — 0 active errors.")
+            }
+        }
+    }
+
+    fun copyDiagnostics(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val report = buildReportText(diagnostics.value)
+        cm.setPrimaryClip(ClipData.newPlainText("VG AI Studio Diagnostics", report))
+        true
+    }.getOrDefault(false)
+
+    fun exportDiagnostics(context: Context): Boolean = runCatching {
+        val report = buildReportText(diagnostics.value)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "VG AI Studio Diagnostics Report")
+            putExtra(Intent.EXTRA_TEXT, report)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Export Diagnostics Report").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+        true
+    }.getOrDefault(false)
 }
 
 enum class SettingsCategory(
@@ -181,6 +248,7 @@ fun SettingsScreen(
 ) {
     var selectedCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     val palette = LocalVgPalette.current
+    val context = LocalContext.current
     val diagnostics by diagnosticsViewModel.diagnostics.collectAsStateWithLifecycle()
 
     when (val active = selectedCategory) {
@@ -208,32 +276,110 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    if (!diagnostics.isHealthy) {
+                    if (!diagnostics.isHealthy || diagnostics.buildSnapshotCount > 0) {
                         item {
-                            VgGlassCard(borderColor = palette.statusError.copy(alpha = 0.55f)) {
+                            val cardBorder = if (!diagnostics.isHealthy) palette.statusError else palette.statusWarning
+                            VgGlassCard(borderColor = cardBorder.copy(alpha = 0.55f)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "${diagnostics.errorCount} active runtime error(s)",
+                                        text = if (!diagnostics.isHealthy) {
+                                            "${diagnostics.errorCount} live runtime error(s)"
+                                        } else {
+                                            "0 live runtime errors"
+                                        },
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = palette.statusError
+                                        color = if (!diagnostics.isHealthy) palette.statusError else palette.statusSuccess
                                     )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        IconButton(
+                                            onClick = {
+                                                val ok = diagnosticsViewModel.copyDiagnostics(context)
+                                                Toast.makeText(
+                                                    context,
+                                                    if (ok) "Diagnostics copied" else "Copy failed",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ContentCopy,
+                                                contentDescription = "Copy diagnostics",
+                                                tint = palette.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { diagnosticsViewModel.exportDiagnostics(context) },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Share,
+                                                contentDescription = "Export diagnostics",
+                                                tint = palette.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (diagnostics.liveRuntimeErrors.isNotEmpty()) {
+                                    diagnostics.liveRuntimeErrors.take(3).forEach { entry ->
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "• [${entry.source}] ${entry.message}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                }
+                                if (diagnostics.buildSnapshotCount > 0) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "${diagnostics.buildSnapshotCount} build log snapshot(s) (excluded from live error count)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.statusWarning
+                                    )
+                                    diagnostics.buildSnapshotErrors.take(2).forEach { entry ->
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = "• [${entry.source}] ${entry.message}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textMuted
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Clear Resolved",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.primary,
+                                        modifier = Modifier.clickable { diagnosticsViewModel.clearResolved() }
+                                    )
+                                    if (diagnostics.buildSnapshotCount > 0) {
+                                        Text(
+                                            text = "Clear Build Logs",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.statusWarning,
+                                            modifier = Modifier.clickable { diagnosticsViewModel.clearBuildSnapshots() }
+                                        )
+                                    }
                                     Text(
                                         text = "Dismiss all",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = palette.primary,
+                                        color = palette.statusError,
                                         modifier = Modifier.clickable { diagnosticsViewModel.clearErrors() }
-                                    )
-                                }
-                                diagnostics.activeErrors.take(3).forEach { entry ->
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "• [${entry.source}] ${entry.message}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textSecondary
                                     )
                                 }
                             }

@@ -149,6 +149,7 @@ fun ChatScreen(
                 JarvisCallPhase.LISTENING, JarvisCallPhase.SPEAKING -> palette.statusSuccess
                 JarvisCallPhase.THINKING -> palette.statusInfo
                 JarvisCallPhase.INTERRUPTED -> palette.statusWarning
+                JarvisCallPhase.ERROR -> palette.statusError
                 JarvisCallPhase.STANDBY -> palette.secondary
             }
             VgStatusChip(

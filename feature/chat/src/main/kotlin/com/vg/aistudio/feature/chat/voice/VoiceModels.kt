@@ -16,11 +16,12 @@ enum class VoiceLanguage(val displayName: String, val localeTag: String) {
 }
 
 enum class JarvisCallPhase(val label: String) {
-    STANDBY("Standby"),
+    STANDBY("Idle"),
     LISTENING("Listening"),
     THINKING("Thinking"),
     SPEAKING("Speaking"),
-    INTERRUPTED("Interrupted")
+    INTERRUPTED("Interrupted"),
+    ERROR("Error")
 }
 
 enum class VoiceProfile(

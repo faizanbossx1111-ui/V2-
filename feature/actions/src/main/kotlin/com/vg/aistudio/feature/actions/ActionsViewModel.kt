@@ -140,19 +140,19 @@ class ActionsViewModel @Inject constructor(
             delay(350)
 
             if (simulateError) {
-                val errLine = "e: file://ChatScreen.kt:155:21 Unresolved reference 'SendIcon'."
+                val errLine = "[SIMULATED CHECK] Sample compile error for Auto-Fix diagnostics demo."
                 emitLog("GRADLE", ":app:compileDebugKotlin", "ERROR", ConsoleFilter.ERRORS, errLine)
                 updateStage(3, PipelineStageStatus.ERROR)
                 _state.update {
                     it.copy(
                         isPipelineRunning = false,
                         pinnedError = PinnedError(
-                            fileName = "ChatScreen.kt",
-                            lineNumber = 155,
-                            message = "Unresolved reference 'SendIcon'.",
+                            fileName = "SampleCheck.kt",
+                            lineNumber = 1,
+                            message = "Simulated compile error (not a live runtime failure).",
                             rawLog = errLine
                         ),
-                        statusBanner = "Build failed — Error pinned at top. Tap Auto-Fix to patch & retry."
+                        statusBanner = "Simulated build check failed — Error pinned at top."
                     )
                 }
                 return@launch
@@ -414,7 +414,7 @@ class ActionsViewModel @Inject constructor(
             message = message
         )
         if (level.equals("ERROR", ignoreCase = true)) {
-            diagnosticsStore.recordError("Actions/$source", "$taskName: $message")
+            diagnosticsStore.recordBuildSnapshot("Actions/$source", "$taskName: $message")
         }
         _state.update { it.copy(logs = it.logs + line) }
     }

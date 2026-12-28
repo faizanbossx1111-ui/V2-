@@ -481,4 +481,9 @@ class ChatViewModel @Inject constructor(
             )
         }
     }
+
+    override fun onCleared() {
+        voiceEngine.releaseResources()
+        super.onCleared()
+    }
 }
