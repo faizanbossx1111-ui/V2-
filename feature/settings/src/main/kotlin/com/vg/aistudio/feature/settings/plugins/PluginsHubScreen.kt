@@ -1,5 +1,9 @@
 package com.vg.aistudio.feature.settings.plugins
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +28,8 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
@@ -47,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -65,6 +72,8 @@ import com.vg.aistudio.core.network.plugins.CorePluginId
 import com.vg.aistudio.core.network.plugins.PluginConnectionState
 import com.vg.aistudio.core.network.plugins.PluginEntry
 import com.vg.aistudio.core.network.plugins.VgPluginRegistry
+import com.vg.aistudio.core.network.plugins.isLocalBridgePlugin
+import com.vg.aistudio.core.network.plugins.resolvePluginState
 import com.vg.aistudio.core.security.SecureVault
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.StateFlow
@@ -109,7 +118,7 @@ class PluginsHubViewModel @Inject constructor(
         CorePluginId.FIREBASE -> secureVault.hasSecret(SecureVault.KEY_FIREBASE_CONFIG)
         CorePluginId.ANTIGRAVITY_SDK -> secureVault.hasSecret(SecureVault.KEY_ANTIGRAVITY_SDK_TOKEN)
         CorePluginId.GEMINI_API -> secureVault.hasSecret(SecureVault.KEY_GEMINI_API)
-        CorePluginId.CHROME_DEVTOOLS -> true
+        CorePluginId.CHROME_DEVTOOLS, CorePluginId.CHROME_BROWSER -> true
     }
 
     fun readEndpointFor(id: CorePluginId): String = when (id) {
@@ -144,12 +153,21 @@ class PluginsHubViewModel @Inject constructor(
             }
             CorePluginId.GEMINI_API -> if (cleanToken.isNotBlank()) secureVault.putSecret(SecureVault.KEY_GEMINI_API, cleanToken)
             CorePluginId.CHROME_DEVTOOLS -> secureVault.putSecret(SecureVault.KEY_DEVTOOLS_BRIDGE_URL, cleanEndpoint)
+            CorePluginId.CHROME_BROWSER -> Unit
         }
         registry.markConfigured(id, cleanEndpoint, hasCredentialFor(id))
     }
 
     fun testConnection(entry: PluginEntry) {
         viewModelScope.launch {
+            if (!entry.isEnabled) {
+                registry.updateHealth(
+                    id = entry.id,
+                    state = PluginConnectionState.DISABLED,
+                    message = "Enable this plugin first to run live health checks."
+                )
+                return@launch
+            }
             if (entry.id == CorePluginId.GEMINI_API) {
                 val key = secureVault.getSecret(SecureVault.KEY_GEMINI_API).orEmpty()
                 val ping = discoveryService.pingEndpoint(AiProviderType.GEMINI, key, entry.endpointUrl)
@@ -161,11 +179,11 @@ class PluginsHubViewModel @Inject constructor(
                 )
             } else {
                 val hasCred = hasCredentialFor(entry.id)
-                if (!hasCred && entry.id != CorePluginId.CHROME_DEVTOOLS) {
+                if (!hasCred && !entry.id.isLocalBridgePlugin()) {
                     registry.updateHealth(
                         id = entry.id,
                         state = PluginConnectionState.NEEDS_CONFIG,
-                        message = "Missing token/project config — tap Configure to store encrypted credentials."
+                        message = "Missing token/project config — tap Config or Open Browser to store encrypted credentials."
                     )
                 } else {
                     registry.updateHealth(
@@ -187,6 +205,7 @@ class PluginsHubViewModel @Inject constructor(
             CorePluginId.ANTIGRAVITY_SDK -> secureVault.removeSecret(SecureVault.KEY_ANTIGRAVITY_SDK_TOKEN)
             CorePluginId.GEMINI_API -> secureVault.removeSecret(SecureVault.KEY_GEMINI_API)
             CorePluginId.CHROME_DEVTOOLS -> secureVault.removeSecret(SecureVault.KEY_DEVTOOLS_BRIDGE_URL)
+            CorePluginId.CHROME_BROWSER -> Unit
         }
         secureVault.putSecret("${SecureVault.KEY_PLUGIN_ENABLED_PREFIX}${id.name}", "false")
         registry.disconnect(id)
@@ -194,8 +213,8 @@ class PluginsHubViewModel @Inject constructor(
 }
 
 private enum class PluginsHubTab(val label: String) {
-    BROWSE("Browse (6 Core)"),
-    INSTALLED("Installed / Connected")
+    BROWSE("Browse All"),
+    INSTALLED("Enabled / Live")
 }
 
 @Composable
@@ -210,16 +229,25 @@ fun PluginsHubScreen(
     var filterMode by remember { mutableStateOf("All") }
     var configuringPlugin by remember { mutableStateOf<PluginEntry?>(null) }
 
+    val context = LocalContext.current
     val filtered = remember(plugins, activeTab, searchQuery, filterMode) {
         plugins.filter { entry ->
+            val resolved = resolvePluginState(
+                id = entry.id,
+                isEnabled = entry.isEnabled,
+                hasCredential = entry.hasCredential,
+                explicitError = entry.state == PluginConnectionState.ERROR,
+                disconnected = entry.state == PluginConnectionState.AVAILABLE && !entry.isEnabled
+            )
             val tabMatch = when (activeTab) {
                 PluginsHubTab.BROWSE -> true
-                PluginsHubTab.INSTALLED -> entry.isEnabled || entry.state == PluginConnectionState.CONNECTED || entry.state == PluginConnectionState.INSTALLED
+                PluginsHubTab.INSTALLED -> entry.isEnabled && resolved != PluginConnectionState.DISABLED
             }
             val filterMatch = when (filterMode) {
                 "Core" -> !entry.id.isOptional
                 "Optional" -> entry.id.isOptional
-                "Connected" -> entry.state == PluginConnectionState.CONNECTED
+                "Connected" -> resolved == PluginConnectionState.CONNECTED
+                "Needs Config" -> resolved == PluginConnectionState.NEEDS_CONFIG
                 else -> true
             }
             val query = searchQuery.trim().lowercase()
@@ -228,6 +256,18 @@ fun PluginsHubScreen(
                 entry.id.tagline.lowercase().contains(query) ||
                 entry.capabilities.any { it.lowercase().contains(query) }
             tabMatch && filterMatch && searchMatch
+        }
+    }
+
+    val liveCount = remember(plugins) {
+        plugins.count {
+            resolvePluginState(
+                id = it.id,
+                isEnabled = it.isEnabled,
+                hasCredential = it.hasCredential,
+                explicitError = it.state == PluginConnectionState.ERROR,
+                disconnected = it.state == PluginConnectionState.AVAILABLE && !it.isEnabled
+            ) == PluginConnectionState.CONNECTED
         }
     }
 
@@ -243,10 +283,10 @@ fun PluginsHubScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text("Plugins Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text("6 Core Plugins • Zero caps • Firebase optional", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                Text("${plugins.size} Connectors (6 Core + Browser) • Zero caps • Firebase optional", style = MaterialTheme.typography.labelSmall, color = palette.accent)
             }
             VgStatusChip(
-                label = "${plugins.count { it.state == PluginConnectionState.CONNECTED }} live",
+                label = "$liveCount live",
                 color = palette.statusSuccess
             )
         }
@@ -257,7 +297,11 @@ fun PluginsHubScreen(
                 FilterChip(
                     selected = activeTab == tab,
                     onClick = { activeTab = tab },
-                    label = { Text(tab.label) },
+                    label = {
+                        Text(
+                            if (tab == PluginsHubTab.BROWSE) "Browse (${plugins.size})" else tab.label
+                        )
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -278,7 +322,7 @@ fun PluginsHubScreen(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf("All", "Core", "Optional", "Connected").forEach { mode ->
+            listOf("All", "Core", "Optional", "Connected", "Needs Config").forEach { mode ->
                 FilterChip(
                     selected = filterMode == mode,
                     onClick = { filterMode = mode },
@@ -298,6 +342,10 @@ fun PluginsHubScreen(
                     onToggle = { enabled -> viewModel.toggleEnabled(entry.id, enabled) },
                     onConfigure = { configuringPlugin = entry },
                     onTest = { viewModel.testConnection(entry) },
+                    onOpenBrowser = {
+                        val url = entry.id.oauthUrl.ifBlank { entry.endpointUrl }
+                        openUrlInChromeOrBrowser(context, url)
+                    },
                     onDisconnect = { viewModel.disconnect(entry.id) }
                 )
             }
@@ -324,14 +372,23 @@ private fun PluginCard(
     onToggle: (Boolean) -> Unit,
     onConfigure: () -> Unit,
     onTest: () -> Unit,
+    onOpenBrowser: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val palette = LocalVgPalette.current
-    val stateColor = when (entry.state) {
+    val resolvedState = resolvePluginState(
+        id = entry.id,
+        isEnabled = entry.isEnabled,
+        hasCredential = entry.hasCredential,
+        explicitError = entry.state == PluginConnectionState.ERROR,
+        disconnected = entry.state == PluginConnectionState.AVAILABLE && !entry.isEnabled
+    )
+    val stateColor = when (resolvedState) {
         PluginConnectionState.CONNECTED -> palette.statusSuccess
         PluginConnectionState.INSTALLED -> palette.statusInfo
         PluginConnectionState.NEEDS_CONFIG -> palette.statusWarning
         PluginConnectionState.ERROR -> palette.statusError
+        PluginConnectionState.DISABLED -> palette.textMuted
         PluginConnectionState.AVAILABLE -> palette.textMuted
     }
 
@@ -376,8 +433,15 @@ private fun PluginCard(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            VgStatusChip(label = entry.state.label, color = stateColor)
-            entry.lastLatencyMs?.let { VgStatusChip(label = "${it}ms", color = palette.statusSuccess) }
+            VgStatusChip(label = resolvedState.label, color = stateColor)
+            if (entry.isEnabled) {
+                VgStatusChip(label = "Enabled", color = palette.statusSuccess)
+            }
+            entry.lastLatencyMs?.let {
+                if (resolvedState == PluginConnectionState.CONNECTED) {
+                    VgStatusChip(label = "${it}ms", color = palette.statusSuccess)
+                }
+            }
             entry.capabilities.forEach { cap ->
                 VgStatusChip(label = cap, color = palette.primary)
             }
@@ -425,6 +489,13 @@ private fun PluginCard(
                 Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(15.dp))
                 Text(" Test")
             }
+            IconButton(onClick = onOpenBrowser) {
+                Icon(
+                    imageVector = Icons.Rounded.OpenInBrowser,
+                    contentDescription = "Open in Chrome / Browser",
+                    tint = palette.accent
+                )
+            }
             if (entry.hasCredential || entry.isEnabled) {
                 IconButton(onClick = onDisconnect) {
                     Icon(Icons.Rounded.LinkOff, contentDescription = "Disconnect", tint = palette.statusWarning)
@@ -450,17 +521,11 @@ private fun ConfigurePluginDialog(
         CorePluginId.ANTIGRAVITY_SDK -> "SDK Token / Key"
         CorePluginId.GEMINI_API -> "Gemini API Key"
         CorePluginId.CHROME_DEVTOOLS -> "Optional Bridge Token"
+        CorePluginId.CHROME_BROWSER -> "No token required (optional note)"
     }
 
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val oauthUrl = when (entry.id) {
-        CorePluginId.GITHUB -> "https://github.com/settings/tokens/new?scopes=repo,workflow&description=VG-AI-Studio"
-        CorePluginId.GOOGLE_CLOUD_ANTIGRAVITY -> "https://console.cloud.google.com/run"
-        CorePluginId.FIREBASE -> "https://console.firebase.google.com/"
-        CorePluginId.ANTIGRAVITY_SDK -> "https://aistudio.google.com/"
-        CorePluginId.GEMINI_API -> "https://aistudio.google.com/app/apikey"
-        CorePluginId.CHROME_DEVTOOLS -> "https://developer.chrome.com/docs/devtools/"
-    }
+    val context = LocalContext.current
+    val oauthUrl = entry.id.oauthUrl.ifBlank { entry.endpointUrl }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -472,16 +537,11 @@ private fun ConfigurePluginDialog(
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(
-                    onClick = {
-                        val intent = android.content.Intent(
-                            android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse(oauthUrl)
-                        ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
-                        runCatching { context.startActivity(intent) }
-                    },
+                    onClick = { openUrlInChromeOrBrowser(context, oauthUrl) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Connect via Browser / OAuth")
+                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(" Open in Chrome / OAuth")
                 }
                 OutlinedTextField(
                     value = endpoint,
@@ -513,6 +573,40 @@ private fun ConfigurePluginDialog(
     )
 }
 
+/**
+ * Opens an OAuth/setup URL in Chrome Custom Tab when Chrome is installed,
+ * falling back cleanly to the default system browser on API 24–36+.
+ */
+private fun openUrlInChromeOrBrowser(context: Context, url: String) {
+    val cleanUrl = url.trim().ifBlank { "https://www.google.com/" }
+    val uri = Uri.parse(cleanUrl)
+    val customTabIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        setPackage("com.android.chrome")
+        putExtra("android.support.customtabs.extra.SESSION", null as android.os.IBinder?)
+        putExtra("android.support.customtabs.extra.ENABLE_URLBAR_HIDING", true)
+        putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF0F172A.toInt())
+    }
+    val launchedChrome = runCatching {
+        context.startActivity(customTabIntent)
+        true
+    }.getOrDefault(false)
+
+    if (!launchedChrome) {
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallbackIntent) }
+            .onFailure {
+                Toast.makeText(
+                    context,
+                    "No browser app found to open $cleanUrl",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+    }
+}
+
 private fun pluginIcon(id: CorePluginId): ImageVector = when (id) {
     CorePluginId.GITHUB -> Icons.Rounded.Code
     CorePluginId.GOOGLE_CLOUD_ANTIGRAVITY -> Icons.Rounded.Cloud
@@ -520,4 +614,5 @@ private fun pluginIcon(id: CorePluginId): ImageVector = when (id) {
     CorePluginId.ANTIGRAVITY_SDK -> Icons.Rounded.Extension
     CorePluginId.GEMINI_API -> Icons.Rounded.Key
     CorePluginId.CHROME_DEVTOOLS -> Icons.Rounded.BugReport
+    CorePluginId.CHROME_BROWSER -> Icons.Rounded.Public
 }

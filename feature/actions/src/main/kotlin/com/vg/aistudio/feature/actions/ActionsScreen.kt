@@ -350,6 +350,12 @@ fun ActionsScreen(
                         style = VgConsoleTextStyle,
                         color = palette.textSecondary
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Verify size & SHA-256 before installing — do not confuse with older ~8 MB local APKs in Downloads.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.statusWarning
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

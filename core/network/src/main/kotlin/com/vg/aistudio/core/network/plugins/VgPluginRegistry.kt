@@ -30,11 +30,22 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == CorePluginId.GEMINI_API && config.appliedAtMs > 0L) {
+                    val hasCred = config.hasApiKey || entry.hasCredential
+                    val nextState = resolvePluginState(
+                        id = entry.id,
+                        isEnabled = entry.isEnabled,
+                        hasCredential = hasCred
+                    )
                     entry.copy(
                         endpointUrl = config.baseUrl,
+                        hasCredential = hasCred,
                         lastLatencyMs = config.latencyMs ?: entry.lastLatencyMs,
-                        state = if (entry.isEnabled) PluginConnectionState.CONNECTED else PluginConnectionState.INSTALLED,
-                        healthMessage = "Synced with Models Hub (${config.modelId})"
+                        state = nextState,
+                        healthMessage = when (nextState) {
+                            PluginConnectionState.DISABLED -> "Disabled • Config synced (${config.modelId})"
+                            PluginConnectionState.CONNECTED -> "Synced with Models Hub (${config.modelId})"
+                            else -> "Needs API key in Models Hub"
+                        }
                     )
                 } else entry
             }
@@ -45,16 +56,16 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
-                    val isLocalBridge = id == CorePluginId.CHROME_DEVTOOLS || id == CorePluginId.ANTIGRAVITY_SDK
-                    val nextState = when {
-                        !enabled -> PluginConnectionState.INSTALLED
-                        entry.hasCredential || isLocalBridge -> PluginConnectionState.CONNECTED
-                        else -> PluginConnectionState.NEEDS_CONFIG
-                    }
-                    val nextMessage = when {
-                        !enabled -> "Disabled by user"
-                        nextState == PluginConnectionState.CONNECTED -> "Enabled & ready"
-                        else -> "Needs credential/token"
+                    val nextState = resolvePluginState(
+                        id = id,
+                        isEnabled = enabled,
+                        hasCredential = entry.hasCredential
+                    )
+                    val nextMessage = when (nextState) {
+                        PluginConnectionState.DISABLED -> if (entry.hasCredential) "Disabled (credentials saved)" else "Disabled"
+                        PluginConnectionState.CONNECTED -> "Enabled & ready"
+                        PluginConnectionState.NEEDS_CONFIG -> "Enabled • Needs credential/token"
+                        else -> entry.healthMessage
                     }
                     entry.copy(
                         isEnabled = enabled,
@@ -68,19 +79,19 @@ class VgPluginRegistry @Inject constructor() {
 
     fun markConfigured(id: CorePluginId, endpointUrl: String, hasCredential: Boolean) {
         val cleanUrl = endpointUrl.trim().ifBlank { id.defaultEndpoint }
-        val isLocalBridge = id == CorePluginId.CHROME_DEVTOOLS || id == CorePluginId.ANTIGRAVITY_SDK
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
-                    val nextState = when {
-                        !entry.isEnabled -> PluginConnectionState.INSTALLED
-                        hasCredential || isLocalBridge -> PluginConnectionState.CONNECTED
-                        else -> PluginConnectionState.NEEDS_CONFIG
-                    }
+                    val nextState = resolvePluginState(
+                        id = id,
+                        isEnabled = entry.isEnabled,
+                        hasCredential = hasCredential
+                    )
                     val nextMessage = when {
-                        !entry.isEnabled -> "Disabled by user (config saved)"
+                        nextState == PluginConnectionState.DISABLED && hasCredential -> "Disabled (credentials saved encrypted)"
+                        nextState == PluginConnectionState.DISABLED -> "Disabled"
                         hasCredential -> "Credentials saved encrypted in Keystore"
-                        isLocalBridge -> "Local bridge ready"
+                        id.isLocalBridgePlugin() -> "Local bridge ready"
                         else -> "Needs credential/token"
                     }
                     entry.copy(
@@ -103,12 +114,19 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
-                    val effectiveState = if (!entry.isEnabled && state == PluginConnectionState.CONNECTED) {
-                        PluginConnectionState.INSTALLED
-                    } else state
-                    val effectiveMessage = if (!entry.isEnabled && state == PluginConnectionState.CONNECTED) {
-                        "Disabled by user (connection reachable)"
-                    } else message
+                    val effectiveState = resolvePluginState(
+                        id = id,
+                        isEnabled = entry.isEnabled,
+                        hasCredential = entry.hasCredential || state == PluginConnectionState.CONNECTED,
+                        explicitError = state == PluginConnectionState.ERROR
+                    )
+                    val effectiveMessage = when {
+                        effectiveState == PluginConnectionState.DISABLED && state == PluginConnectionState.CONNECTED ->
+                            "Disabled (endpoint reachable)"
+                        effectiveState == PluginConnectionState.DISABLED ->
+                            "Disabled"
+                        else -> message
+                    }
                     entry.copy(
                         state = effectiveState,
                         healthMessage = effectiveMessage,
@@ -127,7 +145,12 @@ class VgPluginRegistry @Inject constructor() {
                         isEnabled = false,
                         hasCredential = false,
                         lastLatencyMs = null,
-                        state = PluginConnectionState.AVAILABLE,
+                        state = resolvePluginState(
+                            id = id,
+                            isEnabled = false,
+                            hasCredential = false,
+                            disconnected = true
+                        ),
                         healthMessage = "Disconnected cleanly"
                     )
                 } else entry
@@ -190,7 +213,7 @@ class VgPluginRegistry @Inject constructor() {
     private fun buildDefaultPlugins(): List<PluginEntry> = listOf(
         PluginEntry(
             id = CorePluginId.GITHUB,
-            state = PluginConnectionState.NEEDS_CONFIG,
+            state = PluginConnectionState.DISABLED,
             isEnabled = false,
             capabilities = listOf("Repos & Branches", "Clone / Inspect", "Issues & PRs", "Actions Triggers"),
             tools = listOf(
@@ -201,7 +224,7 @@ class VgPluginRegistry @Inject constructor() {
         ),
         PluginEntry(
             id = CorePluginId.GOOGLE_CLOUD_ANTIGRAVITY,
-            state = PluginConnectionState.NEEDS_CONFIG,
+            state = PluginConnectionState.DISABLED,
             isEnabled = false,
             capabilities = listOf("App Build Hooks", "Deploy Triggers", "Ops Diagnostics"),
             tools = listOf(
@@ -221,7 +244,7 @@ class VgPluginRegistry @Inject constructor() {
         ),
         PluginEntry(
             id = CorePluginId.ANTIGRAVITY_SDK,
-            state = PluginConnectionState.INSTALLED,
+            state = PluginConnectionState.CONNECTED,
             isEnabled = true,
             capabilities = listOf("Agent Config", "Diagnostics", "Workflow Templates"),
             tools = listOf(
@@ -232,7 +255,7 @@ class VgPluginRegistry @Inject constructor() {
             id = CorePluginId.GEMINI_API,
             state = PluginConnectionState.NEEDS_CONFIG,
             isEnabled = true,
-            capabilities = listOf("7 Reference Profiles", "Live Streaming", "Models Hub Sync"),
+            capabilities = listOf("Dynamic Discovery", "Live Streaming", "Models Hub Sync"),
             tools = listOf(
                 PluginToolDescriptor("gemini.list_models", CorePluginId.GEMINI_API, "List Available Models", "Query active Gemini API model catalog", requiresConfirmation = false),
                 PluginToolDescriptor("gemini.run_prompt", CorePluginId.GEMINI_API, "Run Prompt", "Execute prompt via active model route", requiresConfirmation = false)
@@ -240,11 +263,21 @@ class VgPluginRegistry @Inject constructor() {
         ),
         PluginEntry(
             id = CorePluginId.CHROME_DEVTOOLS,
-            state = PluginConnectionState.INSTALLED,
+            state = PluginConnectionState.CONNECTED,
             isEnabled = true,
             capabilities = listOf("DOM/UI Audit", "Console & Logs", "Automation Bridge"),
             tools = listOf(
                 PluginToolDescriptor("devtools.handoff_logs", CorePluginId.CHROME_DEVTOOLS, "Handoff Telemetry", "Export sanitized console/perf summary", requiresConfirmation = false)
+            )
+        ),
+        PluginEntry(
+            id = CorePluginId.CHROME_BROWSER,
+            state = PluginConnectionState.CONNECTED,
+            isEnabled = true,
+            capabilities = listOf("Custom Tabs OAuth", "Live URL Preview", "Web Handoff"),
+            tools = listOf(
+                PluginToolDescriptor("browser.open_url", CorePluginId.CHROME_BROWSER, "Open in Chrome / Browser", "Launch URL in Chrome Custom Tab with system fallback", requiresConfirmation = false),
+                PluginToolDescriptor("browser.search_web", CorePluginId.CHROME_BROWSER, "Web Search Handoff", "Open sanitized search query in browser", requiresConfirmation = false)
             )
         )
     )

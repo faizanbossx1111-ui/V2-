@@ -49,7 +49,7 @@ data class BuildArtifact(
     val sha256Checksum: String,
     val localPath: String,
     val applicationId: String = "com.vg.aistudio.debug",
-    val versionName: String = "1.0.0-part1",
+    val versionName: String = "1.0.0",
     val versionCode: Int = 1,
     val buildTimestampLabel: String = "",
     val downloadUrl: String = ""
