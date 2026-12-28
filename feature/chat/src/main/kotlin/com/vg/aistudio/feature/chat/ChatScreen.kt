@@ -36,6 +36,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -44,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,6 +81,7 @@ fun ChatScreen(
     val context = LocalContext.current
     var showModelMenu by remember { mutableStateOf(false) }
     var pendingCallModeAfterPermission by remember { mutableStateOf(false) }
+    var pendingHandoff by remember { mutableStateOf<Pair<MediaHandoffTarget, String>?>(null) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -408,7 +412,7 @@ fun ChatScreen(
                                             .clip(RoundedCornerShape(50))
                                             .background(palette.statusInfo.copy(alpha = 0.16f))
                                             .clickable {
-                                                viewModel.onIntent(ChatIntent.TriggerHandoff(target, msg.content))
+                                                pendingHandoff = target to msg.content
                                             }
                                             .padding(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
@@ -542,5 +546,31 @@ fun ChatScreen(
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
+    }
+
+    pendingHandoff?.let { (target, payloadSummary) ->
+        AlertDialog(
+            onDismissRequest = { pendingHandoff = null },
+            title = { Text("Confirm Handoff → ${target.label}") },
+            text = {
+                Text(
+                    "Forward this AI-inspected summary to ${target.label}?\n\n" +
+                        payloadSummary.take(400)
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.onIntent(ChatIntent.TriggerHandoff(target, payloadSummary))
+                    pendingHandoff = null
+                }) {
+                    Text("Confirm & Forward")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingHandoff = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

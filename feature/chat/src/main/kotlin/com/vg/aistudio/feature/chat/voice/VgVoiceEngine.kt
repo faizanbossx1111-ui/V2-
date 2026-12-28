@@ -503,6 +503,13 @@ class VgVoiceEngine @Inject constructor(
 
                         override fun onError(error: Int) {
                             val readable = describeSpeechError(error)
+                            // Destroy poisoned recognizer instance on mic/screen-recorder lock contention (Bug #6)
+                            if (error == SpeechRecognizer.ERROR_AUDIO ||
+                                error == SpeechRecognizer.ERROR_CLIENT ||
+                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            ) {
+                                resetSpeechRecognizer()
+                            }
                             _liveState.update {
                                 it.copy(
                                     isListening = false,
@@ -564,6 +571,14 @@ class VgVoiceEngine @Inject constructor(
             runCatching { speechRecognizer?.stopListening() }
             _liveState.update { it.copy(isListening = false, rmsLevel = 0f) }
         }
+    }
+
+    private fun resetSpeechRecognizer() {
+        runCatching {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
     }
 
     private fun describeSpeechError(code: Int): String = when (code) {
