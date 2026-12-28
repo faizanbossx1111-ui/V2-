@@ -1,0 +1,257 @@
+package com.vg.aistudio.core.network.discovery
+
+import com.vg.aistudio.core.network.model.AiModelInfo
+import com.vg.aistudio.core.network.model.AiProviderType
+import com.vg.aistudio.core.network.model.ModelSpeedTier
+import com.vg.aistudio.core.network.model.ModelVerificationStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.inject.Inject
+import javax.inject.Singleton
+import javax.net.ssl.SSLException
+
+data class DiscoveryResult(
+    val provider: AiProviderType,
+    val models: List<AiModelInfo>,
+    val latencyMs: Long,
+    val httpCode: Int? = null,
+    val error: String? = null
+)
+
+data class PingResult(
+    val provider: AiProviderType,
+    val reachable: Boolean,
+    val latencyMs: Long,
+    val httpCode: Int? = null,
+    val diagnostic: String
+)
+
+/**
+ * Dynamically discovers and verifies available models from any AI provider API.
+ * Supports Gemini, Anthropic, OpenAI, Groq, DeepSeek, OpenRouter, Mistral, xAI,
+ * and custom REST/WebSocket gateway endpoints with actionable error diagnostics.
+ * Never logs or exposes raw API keys.
+ */
+@Singleton
+class AiModelDiscoveryService @Inject constructor(
+    private val okHttpClient: OkHttpClient,
+    private val json: Json
+) {
+    /**
+     * Validates API key format locally before making a network call.
+     * Returns an actionable error message, or null when valid.
+     */
+    fun validateKeyFormat(provider: AiProviderType, apiKey: String): String? {
+        val trimmed = apiKey.trim()
+        if (provider == AiProviderType.LOCAL || provider == AiProviderType.CUSTOM) {
+            return null
+        }
+        if (trimmed.isEmpty()) return "API key is required for ${provider.displayName}."
+        if (trimmed.any { it.isWhitespace() }) return "API key contains whitespace — remove extra spaces/newlines."
+        if (trimmed.length < 10) return "API key looks too short for ${provider.displayName}."
+        return null
+    }
+
+    /**
+     * Normalizes base URLs (handles missing trailing slashes and ws:// / wss:// gateway schemes for REST probes).
+     */
+    fun normalizeRestBaseUrl(rawUrl: String?, fallback: String): String {
+        val candidate = rawUrl?.trim()?.takeIf { it.isNotBlank() } ?: fallback
+        val httpNormalized = when {
+            candidate.startsWith("wss://", ignoreCase = true) -> "https://" + candidate.substring(6)
+            candidate.startsWith("ws://", ignoreCase = true) -> "http://" + candidate.substring(5)
+            candidate.startsWith("http://", ignoreCase = true) || candidate.startsWith("https://", ignoreCase = true) -> candidate
+            else -> "https://$candidate"
+        }
+        return if (httpNormalized.endsWith("/")) httpNormalized else "$httpNormalized/"
+    }
+
+    suspend fun pingEndpoint(
+        provider: AiProviderType,
+        apiKey: String,
+        customBaseUrl: String? = null
+    ): PingResult {
+        val res = discoverModels(provider, apiKey, customBaseUrl)
+        return if (res.error == null) {
+            PingResult(
+                provider = provider,
+                reachable = true,
+                latencyMs = res.latencyMs,
+                httpCode = res.httpCode,
+                diagnostic = "Healthy • ${res.models.size} models • ${res.latencyMs}ms"
+            )
+        } else {
+            PingResult(
+                provider = provider,
+                reachable = false,
+                latencyMs = res.latencyMs,
+                httpCode = res.httpCode,
+                diagnostic = res.error
+            )
+        }
+    }
+
+    suspend fun discoverModels(
+        provider: AiProviderType,
+        apiKey: String,
+        customBaseUrl: String? = null
+    ): DiscoveryResult = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        validateKeyFormat(provider, trimmedKey)?.let { validationError ->
+            return@withContext DiscoveryResult(
+                provider = provider,
+                models = emptyList(),
+                latencyMs = 0L,
+                error = validationError
+            )
+        }
+
+        val baseUrl = normalizeRestBaseUrl(customBaseUrl, provider.defaultBaseUrl)
+        val path = provider.modelsPath.trimStart('/')
+        val fullUrl = if (provider.authHeaderType == "query_key") {
+            "$baseUrl$path?key=$trimmedKey"
+        } else {
+            "$baseUrl$path"
+        }
+
+        val requestBuilder = try {
+            Request.Builder().url(fullUrl).get()
+        } catch (_: IllegalArgumentException) {
+            return@withContext DiscoveryResult(
+                provider = provider,
+                models = emptyList(),
+                latencyMs = 0L,
+                error = "Invalid endpoint URL format. Check Base URL for ${provider.displayName}."
+            )
+        }
+
+        when (provider.authHeaderType) {
+            "bearer" -> if (trimmedKey.isNotBlank()) requestBuilder.addHeader("Authorization", "Bearer $trimmedKey")
+            "x_api_key" -> {
+                if (trimmedKey.isNotBlank()) requestBuilder.addHeader("x-api-key", trimmedKey)
+                requestBuilder.addHeader("anthropic-version", "2023-06-01")
+            }
+        }
+
+        val startedAt = System.currentTimeMillis()
+        runCatching {
+            okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+                val latency = System.currentTimeMillis() - startedAt
+                if (!response.isSuccessful) {
+                    return@withContext DiscoveryResult(
+                        provider = provider,
+                        models = emptyList(),
+                        latencyMs = latency,
+                        httpCode = response.code,
+                        error = describeHttpError(provider, response.code)
+                    )
+                }
+
+                val body = response.body?.string().orEmpty()
+                val parsed = runCatching { parseProviderModels(provider, body, latency) }
+                    .getOrElse { emptyList() }
+                DiscoveryResult(
+                    provider = provider,
+                    models = parsed,
+                    latencyMs = latency,
+                    httpCode = response.code
+                )
+            }
+        }.getOrElse { ex ->
+            DiscoveryResult(
+                provider = provider,
+                models = emptyList(),
+                latencyMs = System.currentTimeMillis() - startedAt,
+                error = sanitizeErrorMessage(describeException(provider, ex), trimmedKey)
+            )
+        }
+    }
+
+    private fun describeHttpError(provider: AiProviderType, code: Int): String = when (code) {
+        400 -> "HTTP 400: Bad request — verify endpoint path or model parameters."
+        401 -> "HTTP 401: Unauthorized — API key is invalid or revoked for ${provider.displayName}."
+        403 -> "HTTP 403: Forbidden — check API key permissions, region, or billing quota."
+        404 -> "HTTP 404: Endpoint not found — verify Base URL for ${provider.displayName}."
+        429 -> "HTTP 429: Rate limit / quota exceeded — switch model or enable Auto-Mode fallback."
+        in 500..599 -> "HTTP $code: ${provider.displayName} server error — retry shortly."
+        else -> "HTTP $code: Connection rejected by ${provider.displayName}."
+    }
+
+    private fun describeException(provider: AiProviderType, ex: Throwable): String = when (ex) {
+        is SocketTimeoutException -> "Timeout: ${provider.displayName} did not respond in time. Check network or Base URL."
+        is UnknownHostException -> "Offline / DNS error: Cannot reach ${provider.displayName} host."
+        is ConnectException -> "Connection refused: Ensure local/custom gateway is running."
+        is SSLException -> "TLS/SSL error: Certificate validation failed for ${provider.displayName}."
+        else -> ex.message ?: "Network error while contacting ${provider.displayName}."
+    }
+
+    private fun sanitizeErrorMessage(message: String, rawKey: String): String {
+        var clean = message.replace(Regex("key=[^&\\s]+"), "key=***")
+        if (rawKey.isNotBlank()) {
+            clean = clean.replace(rawKey, "***")
+        }
+        return clean
+    }
+
+    private fun parseProviderModels(
+        provider: AiProviderType,
+        rawJson: String,
+        latencyMs: Long
+    ): List<AiModelInfo> {
+        val root = json.parseToJsonElement(rawJson).jsonObject
+        val array = when (provider) {
+            AiProviderType.GEMINI -> root["models"]?.jsonArray
+            else -> root["data"]?.jsonArray
+        } ?: return emptyList()
+
+        return array.mapNotNull { element ->
+            val obj = element.jsonObject
+            val rawId = when (provider) {
+                AiProviderType.GEMINI -> obj["name"]?.jsonPrimitive?.content?.removePrefix("models/")
+                else -> obj["id"]?.jsonPrimitive?.content
+            } ?: return@mapNotNull null
+
+            val display = obj["displayName"]?.jsonPrimitive?.content
+                ?: obj["name"]?.jsonPrimitive?.content
+                ?: rawId
+
+            val lower = rawId.lowercase()
+            val speedTier = when {
+                "flash" in lower || "mini" in lower || "nano" in lower || "haiku" in lower || "instant" in lower || "8b" in lower ->
+                    ModelSpeedTier.ULTRA_FAST
+                "turbo" in lower || "small" in lower || "sonnet" in lower || "chat" in lower ->
+                    ModelSpeedTier.FAST
+                "opus" in lower || "o1" in lower || "o3" in lower || "reasoner" in lower || "large" in lower ->
+                    ModelSpeedTier.HEAVY
+                else -> ModelSpeedTier.BALANCED
+            }
+
+            val caps = buildList {
+                if ("vision" in lower || "4o" in lower || "gemini" in lower || "pixtral" in lower || "claude-3" in lower || "claude-4" in lower) add("vision")
+                if ("coder" in lower || "codestral" in lower || "sonnet" in lower || "gpt-4" in lower || "gemini" in lower) add("coding")
+                if ("r1" in lower || "reason" in lower || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") || "qwq" in lower) add("reasoning")
+                if (speedTier == ModelSpeedTier.ULTRA_FAST) add("fast")
+            }
+
+            AiModelInfo(
+                id = rawId,
+                displayName = display,
+                provider = provider,
+                capabilities = caps.ifEmpty { listOf("text") },
+                speedTier = speedTier,
+                verificationStatus = ModelVerificationStatus.VERIFIED,
+                latencyMs = latencyMs,
+                isDiscoveredFromApi = true
+            )
+        }
+    }
+}
