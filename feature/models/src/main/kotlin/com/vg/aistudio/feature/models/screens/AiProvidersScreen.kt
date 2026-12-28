@@ -45,6 +45,7 @@ import androidx.lifecycle.viewModelScope
 import com.vg.aistudio.core.designsystem.components.GlowingActionButton
 import com.vg.aistudio.core.designsystem.components.LiquidGlassCard
 import com.vg.aistudio.core.designsystem.components.VgStatusChip
+import com.vg.aistudio.core.designsystem.diagnostics.VgDiagnosticsStore
 import com.vg.aistudio.core.designsystem.theme.LocalVgPalette
 import com.vg.aistudio.core.network.discovery.AiModelDiscoveryService
 import com.vg.aistudio.core.network.model.ActiveAiConfig
@@ -73,7 +74,8 @@ data class ProviderUiConfig(
     val isTesting: Boolean = false,
     val lastLatencyMs: Long? = null,
     val testStatus: String? = null,
-    val testSuccess: Boolean? = null
+    val testSuccess: Boolean? = null,
+    val lastHttpCode: Int? = null
 )
 
 @HiltViewModel
@@ -81,7 +83,8 @@ class AiProvidersViewModel @Inject constructor(
     private val secureVault: SecureVault,
     private val discoveryService: AiModelDiscoveryService,
     private val activeConfigStore: ActiveAiConfigStore,
-    private val smartRouter: SmartAiRouter
+    private val smartRouter: SmartAiRouter,
+    private val diagnosticsStore: VgDiagnosticsStore
 ) : ViewModel() {
 
     private val managedProviders = listOf(
@@ -200,20 +203,25 @@ class AiProvidersViewModel @Inject constructor(
             list.map {
                 if (it.provider == config.provider) {
                     it.copy(
-                        testStatus = "Saved & Applied live → $display",
-                        testSuccess = true
+                        testStatus = "Saved encrypted • Validating key live…",
+                        testSuccess = null,
+                        lastHttpCode = null
                     )
                 } else it
             }
         }
+        // Real-time live validation immediately on Save & Apply (Upgrade #14)
+        testConnection(config.copy(apiKey = cleanKey, customBaseUrl = cleanUrl, selectedModel = cleanModel))
     }
 
     fun testConnection(config: ProviderUiConfig) {
+        val diagSource = "API:${config.provider.name}"
         val validationError = discoveryService.validateKeyFormat(config.provider, config.apiKey)
         if (validationError != null) {
+            diagnosticsStore.recordError(diagSource, validationError)
             _providers.update { list ->
                 list.map {
-                    if (it.provider == config.provider) it.copy(testStatus = validationError, testSuccess = false)
+                    if (it.provider == config.provider) it.copy(testStatus = validationError, testSuccess = false, lastHttpCode = null)
                     else it
                 }
             }
@@ -223,7 +231,7 @@ class AiProvidersViewModel @Inject constructor(
         viewModelScope.launch {
             _providers.update { list ->
                 list.map {
-                    if (it.provider == config.provider) it.copy(isTesting = true, testStatus = "Verifying & measuring latency…") else it
+                    if (it.provider == config.provider) it.copy(isTesting = true, testStatus = "Validating key & latency…") else it
                 }
             }
             val result = discoveryService.discoverModels(
@@ -233,25 +241,39 @@ class AiProvidersViewModel @Inject constructor(
             )
             if (result.error == null) {
                 activeConfigStore.updateLatency(config.provider, result.latencyMs)
-            }
-            _providers.update { list ->
-                list.map {
-                    if (it.provider == config.provider) {
-                        if (result.error == null) {
+                diagnosticsStore.clearErrorsForSource(diagSource)
+                _providers.update { list ->
+                    list.map {
+                        if (it.provider == config.provider) {
                             it.copy(
                                 isTesting = false,
                                 testSuccess = true,
+                                lastHttpCode = result.httpCode ?: 200,
                                 lastLatencyMs = result.latencyMs,
-                                testStatus = "Healthy • ${result.models.size} models • ${result.latencyMs}ms"
+                                testStatus = "Valid & Connected • ${result.latencyMs}ms (${result.models.size} models)"
                             )
-                        } else {
+                        } else it
+                    }
+                }
+            } else {
+                val mappedStatus = when (result.httpCode) {
+                    401, 403 -> "Invalid Key / Unauthorized (HTTP ${result.httpCode})"
+                    429 -> "Rate Limit / Quota Exceeded (HTTP 429)"
+                    null -> "Network Unreachable — ${result.error}"
+                    else -> result.error
+                }
+                diagnosticsStore.recordError(diagSource, mappedStatus)
+                _providers.update { list ->
+                    list.map {
+                        if (it.provider == config.provider) {
                             it.copy(
                                 isTesting = false,
                                 testSuccess = false,
-                                testStatus = result.error
+                                lastHttpCode = result.httpCode,
+                                testStatus = mappedStatus
                             )
-                        }
-                    } else it
+                        } else it
+                    }
                 }
             }
         }
@@ -518,10 +540,11 @@ private fun ProviderConfigCard(
             Text(
                 text = status,
                 style = MaterialTheme.typography.labelSmall,
-                color = when (config.testSuccess) {
-                    true -> palette.statusSuccess
-                    false -> palette.statusError
-                    null -> palette.textSecondary
+                color = when {
+                    config.testSuccess == true -> palette.statusSuccess
+                    config.lastHttpCode == 429 || (config.testSuccess == false && config.lastHttpCode == null) -> palette.statusWarning
+                    config.testSuccess == false -> palette.statusError
+                    else -> palette.textSecondary
                 }
             )
         }

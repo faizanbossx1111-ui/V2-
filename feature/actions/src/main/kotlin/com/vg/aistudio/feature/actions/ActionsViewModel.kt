@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vg.aistudio.core.database.dao.BuildLogDao
 import com.vg.aistudio.core.database.entity.BuildLogEntity
+import com.vg.aistudio.core.designsystem.diagnostics.VgDiagnosticsStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.delay
@@ -60,7 +61,8 @@ data class ActionsState(
 @HiltViewModel
 class ActionsViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val buildLogDao: BuildLogDao
+    private val buildLogDao: BuildLogDao,
+    private val diagnosticsStore: VgDiagnosticsStore
 ) : ViewModel() {
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -411,6 +413,9 @@ class ActionsViewModel @Inject constructor(
             taskName = taskName,
             message = message
         )
+        if (level.equals("ERROR", ignoreCase = true)) {
+            diagnosticsStore.recordError("Actions/$source", "$taskName: $message")
+        }
         _state.update { it.copy(logs = it.logs + line) }
     }
 

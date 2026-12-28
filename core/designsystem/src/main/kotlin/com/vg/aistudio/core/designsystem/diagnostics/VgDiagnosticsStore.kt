@@ -37,15 +37,31 @@ class VgDiagnosticsStore @Inject constructor() {
     val state: StateFlow<VgDiagnosticsSnapshot> = _state.asStateFlow()
 
     fun recordError(source: String, message: String) {
+        val cleanSource = source.trim().ifEmpty { "App" }
         val cleanMsg = message.trim()
         if (cleanMsg.isEmpty()) return
-        val entry = RuntimeDiagnosticEntry(
-            id = nextId++,
-            source = source.trim().ifEmpty { "App" },
-            message = cleanMsg
-        )
         _state.update { current ->
-            current.copy(activeErrors = (listOf(entry) + current.activeErrors).take(50))
+            val duplicateExists = current.activeErrors.any {
+                it.source.equals(cleanSource, ignoreCase = true) && it.message == cleanMsg
+            }
+            if (duplicateExists) {
+                current
+            } else {
+                val entry = RuntimeDiagnosticEntry(
+                    id = nextId++,
+                    source = cleanSource,
+                    message = cleanMsg
+                )
+                current.copy(activeErrors = (listOf(entry) + current.activeErrors).take(50))
+            }
+        }
+    }
+
+    fun clearErrorsForSource(source: String) {
+        _state.update { current ->
+            current.copy(
+                activeErrors = current.activeErrors.filterNot { it.source.equals(source, ignoreCase = true) }
+            )
         }
     }
 

@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vg.aistudio.core.designsystem.diagnostics.VgDiagnosticsStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +34,8 @@ data class TerminalState(
 @HiltViewModel
 class TerminalViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    val engine: TerminalExecutionEngine
+    val engine: TerminalExecutionEngine,
+    private val diagnosticsStore: VgDiagnosticsStore
 ) : ViewModel() {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -159,34 +161,41 @@ class TerminalViewModel @Inject constructor(
                 when (bridge) {
                     ExecutionBridge.SANDBOX -> {
                         val out = engine.runSafeSandbox(cmd)
+                        val errLine = out.firstOrNull { it.startsWith("[Error]") || it.startsWith("[Timeout]") }
+                        if (errLine != null) {
+                            diagnosticsStore.recordError("Terminal", errLine)
+                        }
                         _state.update { it.copy(history = it.history + out.map { line -> "$stepPrefix$line" }) }
                     }
                     ExecutionBridge.TERMUX -> {
                         val launched = engine.launchTermuxCommand(cmd)
                         val msg = if (launched) {
-                            "${stepPrefix}Dispatched to Termux RUN_COMMAND bridge: $cmd"
+                            "Dispatched to Termux RUN_COMMAND bridge: $cmd"
                         } else {
-                            "${stepPrefix}Termux not installed or RUN_COMMAND permission needed — fallback to Standard Tier 1."
+                            diagnosticsStore.recordError("Terminal", "Termux not installed or RUN_COMMAND permission missing.")
+                            "Termux not installed or RUN_COMMAND permission needed — fallback to Standard Tier 1."
                         }
-                        _state.update { it.copy(history = it.history + msg) }
+                        _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
                     }
                     ExecutionBridge.SHIZUKU -> {
                         val caps = _state.value.capabilities
                         val msg = if (caps.shizukuInstalled) {
-                            "${stepPrefix}[Shizuku Tier 2] Dispatched elevated ADB command (authorize in Shizuku app if prompted): $cmd"
+                            "[Shizuku Tier 2] Dispatched elevated ADB command (authorize in Shizuku app if prompted): $cmd"
                         } else {
-                            "${stepPrefix}[Fallback → Tier 1] Shizuku binder unavailable on this device."
+                            diagnosticsStore.recordError("Terminal", "Shizuku binder unavailable on this device.")
+                            "[Fallback → Tier 1] Shizuku binder unavailable on this device."
                         }
-                        _state.update { it.copy(history = it.history + msg) }
+                        _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
                     }
                     ExecutionBridge.ROOT -> {
                         val caps = _state.value.capabilities
                         val msg = if (caps.rootBinaryFound) {
-                            "${stepPrefix}[Root Tier 3 • ${caps.rootFlavor}] Guardrail cleared for: $cmd"
+                            "[Root Tier 3 • ${caps.rootFlavor}] Guardrail cleared for: $cmd"
                         } else {
-                            "${stepPrefix}[Fallback → Tier 1] Root binary not found / access denied."
+                            diagnosticsStore.recordError("Terminal", "Root binary not found or access denied.")
+                            "[Fallback → Tier 1] Root binary not found / access denied."
                         }
-                        _state.update { it.copy(history = it.history + msg) }
+                        _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
                     }
                 }
             }

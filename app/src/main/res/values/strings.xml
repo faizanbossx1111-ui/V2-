@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">VG AI Studio</string>
+    <string name="accessibility_service_label">VG AI Studio Assistant</string>
+    <string name="accessibility_service_description">Enables optional on-screen context inspection and user-approved automation hooks for VG AI Studio. No data is transmitted without your explicit action.</string>
 </resources>

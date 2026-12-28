@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -39,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -72,6 +74,7 @@ fun AllPermissionsScreen(
     var permissionStates by remember { mutableStateOf(PermissionsHelper.evaluateAll(context)) }
     var guidedQueue by remember { mutableStateOf<List<PermissionId>>(emptyList()) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var showAccessibilityGuide by remember { mutableStateOf(false) }
 
     fun refreshStates() {
         val updated = PermissionsHelper.evaluateAll(context)
@@ -293,7 +296,9 @@ fun AllPermissionsScreen(
             PermissionCard(
                 item = item,
                 onActionClick = {
-                    if (item.id.isSpecial) {
+                    if (item.id == PermissionId.ACCESSIBILITY && !item.isSatisfied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        showAccessibilityGuide = true
+                    } else if (item.id.isSpecial) {
                         PermissionsHelper.openSpecialPermissionSettings(context, item.id)
                     } else if (item.isSatisfied) {
                         PermissionsHelper.openSpecialPermissionSettings(context, item.id)
@@ -305,6 +310,42 @@ fun AllPermissionsScreen(
         }
 
         item { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+
+    if (showAccessibilityGuide) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityGuide = false },
+            title = { Text("Enable Accessibility (Android 13+)") },
+            text = {
+                Text(
+                    "For sideloaded APKs on Android 13–16+, Android may show 'Restricted setting':\n\n" +
+                        "1. Tap 'Open App Info' below.\n" +
+                        "2. Tap the ⋮ menu (top-right) → 'Allow restricted settings'.\n" +
+                        "3. Return and tap 'Open Accessibility' → enable 'VG AI Studio Assistant'."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showAccessibilityGuide = false
+                    PermissionsHelper.openSpecialPermissionSettings(context, PermissionId.ACCESSIBILITY)
+                }) {
+                    Text("Open Accessibility")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        showAccessibilityGuide = false
+                        PermissionsHelper.openAppInfoSettings(context)
+                    }) {
+                        Text("Open App Info")
+                    }
+                    TextButton(onClick = { showAccessibilityGuide = false }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
     }
 }
 

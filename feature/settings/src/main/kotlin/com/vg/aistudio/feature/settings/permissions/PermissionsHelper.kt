@@ -222,4 +222,25 @@ object PermissionsHelper {
             }
         }
     }
+
+    /**
+     * Opens App Info so users on Android 13+ (API 33+) can tap
+     * "⋮ -> Allow restricted settings" for sideloaded APKs before enabling Accessibility.
+     */
+    fun openAppInfoSettings(context: Context) {
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        val intents = listOf(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (intent in intents) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(intent)
+                return
+            } catch (_: Throwable) {
+                // Try next fallback
+            }
+        }
+    }
 }
