@@ -90,8 +90,8 @@ fun FilesGitScreen(
             title = "Files & Git",
             subtitle = "File Drop, Path Scanner, Diff & Security Guard",
             icon = Icons.Rounded.FolderSpecial,
-            badgeText = "${state.attachments.size} attached",
-            badgeColor = palette.primary
+            badgeText = if (state.attachments.isEmpty()) "0 files (Pick or Scan)" else "${state.attachments.size} file(s) ready",
+            badgeColor = if (state.attachments.isEmpty()) palette.statusWarning else palette.statusSuccess
         )
 
         Row(

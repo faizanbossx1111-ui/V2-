@@ -45,16 +45,21 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
+                    val isLocalBridge = id == CorePluginId.CHROME_DEVTOOLS || id == CorePluginId.ANTIGRAVITY_SDK
                     val nextState = when {
                         !enabled -> PluginConnectionState.INSTALLED
-                        entry.hasCredential || id == CorePluginId.CHROME_DEVTOOLS || id == CorePluginId.ANTIGRAVITY_SDK ->
-                            PluginConnectionState.CONNECTED
+                        entry.hasCredential || isLocalBridge -> PluginConnectionState.CONNECTED
                         else -> PluginConnectionState.NEEDS_CONFIG
+                    }
+                    val nextMessage = when {
+                        !enabled -> "Disabled by user"
+                        nextState == PluginConnectionState.CONNECTED -> "Enabled & ready"
+                        else -> "Needs credential/token"
                     }
                     entry.copy(
                         isEnabled = enabled,
                         state = nextState,
-                        healthMessage = if (!enabled) "Disabled by user" else entry.healthMessage
+                        healthMessage = nextMessage
                     )
                 } else entry
             }
@@ -63,19 +68,26 @@ class VgPluginRegistry @Inject constructor() {
 
     fun markConfigured(id: CorePluginId, endpointUrl: String, hasCredential: Boolean) {
         val cleanUrl = endpointUrl.trim().ifBlank { id.defaultEndpoint }
+        val isLocalBridge = id == CorePluginId.CHROME_DEVTOOLS || id == CorePluginId.ANTIGRAVITY_SDK
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
                     val nextState = when {
                         !entry.isEnabled -> PluginConnectionState.INSTALLED
-                        hasCredential || id == CorePluginId.CHROME_DEVTOOLS -> PluginConnectionState.CONNECTED
+                        hasCredential || isLocalBridge -> PluginConnectionState.CONNECTED
                         else -> PluginConnectionState.NEEDS_CONFIG
+                    }
+                    val nextMessage = when {
+                        !entry.isEnabled -> "Disabled by user (config saved)"
+                        hasCredential -> "Credentials saved encrypted in Keystore"
+                        isLocalBridge -> "Local bridge ready"
+                        else -> "Needs credential/token"
                     }
                     entry.copy(
                         endpointUrl = cleanUrl,
                         hasCredential = hasCredential,
                         state = nextState,
-                        healthMessage = if (hasCredential) "Credentials saved encrypted in Keystore" else "Needs credential/token"
+                        healthMessage = nextMessage
                     )
                 } else entry
             }
@@ -91,9 +103,15 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == id) {
+                    val effectiveState = if (!entry.isEnabled && state == PluginConnectionState.CONNECTED) {
+                        PluginConnectionState.INSTALLED
+                    } else state
+                    val effectiveMessage = if (!entry.isEnabled && state == PluginConnectionState.CONNECTED) {
+                        "Disabled by user (connection reachable)"
+                    } else message
                     entry.copy(
-                        state = state,
-                        healthMessage = message,
+                        state = effectiveState,
+                        healthMessage = effectiveMessage,
                         lastLatencyMs = latencyMs ?: entry.lastLatencyMs
                     )
                 } else entry

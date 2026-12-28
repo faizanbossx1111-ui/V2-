@@ -236,10 +236,10 @@ class ActionsViewModel @Inject constructor(
             }
             emitLog(
                 source = "AI_ROUTER",
-                taskName = ":autofix:retry$nextRetry",
+                taskName = ":autofix:review$nextRetry",
                 level = "WARN",
                 category = ConsoleFilter.CODE,
-                message = "Auto-Fix patched ${error.fileName}:${error.lineNumber} (${error.message}). Retrying pipeline..."
+                message = "Queued ${error.fileName}:${error.lineNumber} (${error.message}) for diagnostic review — no file patch claimed until verified by rebuild."
             )
             delay(300)
             runSamplePipeline(simulateError = false)

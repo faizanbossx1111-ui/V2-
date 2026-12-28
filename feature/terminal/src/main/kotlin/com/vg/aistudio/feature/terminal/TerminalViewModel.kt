@@ -67,27 +67,33 @@ class TerminalViewModel @Inject constructor(
         }
     }
 
+    fun isBridgeAvailable(bridge: ExecutionBridge, caps: CapabilityStatus = _state.value.capabilities): Boolean = when (bridge) {
+        ExecutionBridge.SANDBOX -> true
+        ExecutionBridge.TERMUX -> caps.termuxInstalled
+        ExecutionBridge.SHIZUKU -> caps.shizukuInstalled
+        ExecutionBridge.ROOT -> caps.rootBinaryFound
+    }
+
     fun selectBridge(bridge: ExecutionBridge) {
         val caps = _state.value.capabilities
-        val effectiveBridge = when (bridge) {
-            ExecutionBridge.SHIZUKU -> if (caps.shizukuInstalled) bridge else ExecutionBridge.SANDBOX
-            ExecutionBridge.TERMUX -> if (caps.termuxInstalled) bridge else ExecutionBridge.SANDBOX
-            ExecutionBridge.ROOT -> if (caps.rootBinaryFound) bridge else ExecutionBridge.SANDBOX
-            ExecutionBridge.SANDBOX -> bridge
-        }
-        // Persist chosen execution backend so user never has to re-pick it (Bug #7)
-        prefs.edit().putString(KEY_SELECTED_BRIDGE, effectiveBridge.name).apply()
+        val available = isBridgeAvailable(bridge, caps)
+        prefs.edit().putString(KEY_SELECTED_BRIDGE, bridge.name).apply()
 
-        val fallbackNote = if (effectiveBridge != bridge) {
-            "${bridge.label} unavailable — gracefully fell back to ${effectiveBridge.label} (Tier 1)."
+        val statusNote = if (available) {
+            "Selected ${bridge.label} (${bridge.tierLabel}) — Available & Ready"
         } else {
-            "Switched & saved execution backend → ${effectiveBridge.label} (${effectiveBridge.tierLabel})"
+            "${bridge.label} (${bridge.tierLabel}) is UNAVAILABLE on this device. Install/authorize it first — no silent fallback applied."
+        }
+        if (!available) {
+            diagnosticsStore.recordError("Terminal", statusNote)
+        } else {
+            diagnosticsStore.clearErrorsForSource("Terminal")
         }
         _state.update {
             it.copy(
-                selectedBridge = effectiveBridge,
-                history = it.history + fallbackNote,
-                statusMessage = fallbackNote
+                selectedBridge = bridge,
+                history = it.history + statusNote,
+                statusMessage = statusNote
             )
         }
     }
@@ -123,6 +129,22 @@ class TerminalViewModel @Inject constructor(
         val raw = (commandOverride ?: _state.value.commandInput).trim()
         if (raw.isEmpty()) return
         val bridge = _state.value.selectedBridge
+        val lower = raw.lowercase()
+        val needsFullShell = lower.contains("gradlew") || lower.startsWith("git ") || lower.contains(" && git ") || lower.startsWith("pm install")
+
+        // Explicit gate: block unavailable tiers and gradlew/git on Standard sandbox (no silent fallback)
+        if (!isBridgeAvailable(bridge)) {
+            val blockedMsg = "[Blocked • ${bridge.shortCode}] ${bridge.label} is UNAVAILABLE. Install/authorize ${bridge.label} or switch tiers explicitly."
+            diagnosticsStore.recordError("Terminal", blockedMsg)
+            _state.update { it.copy(history = it.history + blockedMsg, statusMessage = blockedMsg) }
+            return
+        }
+        if (bridge == ExecutionBridge.SANDBOX && needsFullShell) {
+            val gateMsg = "[Gated • STD] '$raw' requires Termux (TX), Shizuku (SH), or Root (RT). Standard read-only sandbox cannot run gradlew/git/pm install."
+            diagnosticsStore.recordError("Terminal", gateMsg)
+            _state.update { it.copy(history = it.history + gateMsg, statusMessage = gateMsg) }
+            return
+        }
 
         // MANDATORY safety guardrail: ALWAYS confirm destructive commands in Hindi, even in Turbo mode!
         if (!bypassGuardrail) {

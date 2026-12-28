@@ -452,6 +452,16 @@ private fun ConfigurePluginDialog(
         CorePluginId.CHROME_DEVTOOLS -> "Optional Bridge Token"
     }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val oauthUrl = when (entry.id) {
+        CorePluginId.GITHUB -> "https://github.com/settings/tokens/new?scopes=repo,workflow&description=VG-AI-Studio"
+        CorePluginId.GOOGLE_CLOUD_ANTIGRAVITY -> "https://console.cloud.google.com/run"
+        CorePluginId.FIREBASE -> "https://console.firebase.google.com/"
+        CorePluginId.ANTIGRAVITY_SDK -> "https://aistudio.google.com/"
+        CorePluginId.GEMINI_API -> "https://aistudio.google.com/app/apikey"
+        CorePluginId.CHROME_DEVTOOLS -> "https://developer.chrome.com/docs/devtools/"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Configure ${entry.id.displayName}") },
@@ -461,6 +471,18 @@ private fun ConfigurePluginDialog(
                     text = "Credentials are stored encrypted locally. Leave token blank to keep existing value.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                OutlinedButton(
+                    onClick = {
+                        val intent = android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(oauthUrl)
+                        ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        runCatching { context.startActivity(intent) }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Connect via Browser / OAuth")
+                }
                 OutlinedTextField(
                     value = endpoint,
                     onValueChange = { endpoint = it },
