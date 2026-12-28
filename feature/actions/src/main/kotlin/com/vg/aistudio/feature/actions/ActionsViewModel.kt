@@ -176,7 +176,7 @@ class ActionsViewModel @Inject constructor(
                 versionName = "1.0.0-part1",
                 versionCode = 1,
                 buildTimestampLabel = builtAt,
-                downloadUrl = "https://github.com/faizanbossx1111-ui/VG-coating-advance/actions"
+                downloadUrl = "https://github.com/faizanbossx1111-ui/V2-/releases/download/v1.0.0-debug/app-debug.apk"
             )
             emitLog("SIGNER", ":app:assembleDebug", "SUCCESS", ConsoleFilter.BUILD_LOGS, "Artifact ready: ${artifact.fileName} (SHA-256: ${sha.take(16)}…)")
             updateStage(4, PipelineStageStatus.SUCCESS)
