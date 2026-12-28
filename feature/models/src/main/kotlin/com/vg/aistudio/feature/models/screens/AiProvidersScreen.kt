@@ -259,8 +259,8 @@ class AiProvidersViewModel @Inject constructor(
                 val mappedStatus = when (result.httpCode) {
                     401, 403 -> "Invalid Key / Unauthorized (HTTP ${result.httpCode})"
                     429 -> "Rate Limit / Quota Exceeded (HTTP 429)"
-                    null -> "Network Unreachable — ${result.error}"
-                    else -> result.error
+                    null -> "Network Unreachable — ${result.error ?: "Unknown error"}"
+                    else -> result.error ?: "HTTP ${result.httpCode}: Connection failed"
                 }
                 diagnosticsStore.recordError(diagSource, mappedStatus)
                 _providers.update { list ->
