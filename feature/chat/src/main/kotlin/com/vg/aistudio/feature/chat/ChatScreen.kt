@@ -385,18 +385,38 @@ fun ChatScreen(
                         )
                         if (msg.isError && msg.retryPrompt != null) {
                             Spacer(modifier = Modifier.height(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(palette.statusWarning.copy(alpha = 0.20f))
-                                    .clickable { viewModel.onIntent(ChatIntent.RetryMessage(msg.retryPrompt)) }
-                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.horizontalScroll(rememberScrollState())
                             ) {
-                                Text(
-                                    text = "Retry Request",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = palette.statusWarning
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(palette.statusWarning.copy(alpha = 0.20f))
+                                        .clickable { viewModel.onIntent(ChatIntent.RetryMessage(msg.retryPrompt)) }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "Retry Request",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = palette.statusWarning
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(palette.statusInfo.copy(alpha = 0.20f))
+                                        .clickable {
+                                            viewModel.onIntent(ChatIntent.SwitchModelAndRetry(msg.retryPrompt, msg.failedModelId))
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "Switch Model & Retry",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = palette.statusInfo
+                                    )
+                                }
                             }
                         }
                         // Explicit auditable handoff chips from AI Media-First inspection

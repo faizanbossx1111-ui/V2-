@@ -20,16 +20,11 @@ object AiModelCatalog {
     )
 
     val bundledModels: List<AiModelInfo> = referenceProfiles + listOf(
-        // Google Gemini (catalog variants)
-        m("gemini-2.5-pro", "Gemini 2.5 Pro", AiProviderType.GEMINI, listOf("reasoning", "coding", "vision", "audio"), ModelSpeedTier.BALANCED),
-        m("gemini-2.5-flash", "Gemini 2.5 Flash", AiProviderType.GEMINI, listOf("fast", "vision", "coding", "reasoning"), ModelSpeedTier.ULTRA_FAST),
-        m("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", AiProviderType.GEMINI, listOf("fast", "mini", "text"), ModelSpeedTier.ULTRA_FAST),
+        // Google Gemini (fallback catalog; live /models discovery overrides automatically)
         m("gemini-2.0-flash", "Gemini 2.0 Flash", AiProviderType.GEMINI, listOf("fast", "vision", "coding"), ModelSpeedTier.ULTRA_FAST),
         m("gemini-2.0-flash-lite", "Gemini 2.0 Flash-Lite", AiProviderType.GEMINI, listOf("fast", "mini"), ModelSpeedTier.ULTRA_FAST),
-        m("gemini-2.0-pro-exp", "Gemini 2.0 Pro (Preview)", AiProviderType.GEMINI, listOf("preview", "reasoning", "coding"), ModelSpeedTier.BALANCED),
         m("gemini-1.5-pro", "Gemini 1.5 Pro", AiProviderType.GEMINI, listOf("vision", "long-context", "legacy"), ModelSpeedTier.BALANCED, isLegacy = true),
         m("gemini-1.5-flash", "Gemini 1.5 Flash", AiProviderType.GEMINI, listOf("fast", "vision", "legacy"), ModelSpeedTier.FAST, isLegacy = true),
-        m("gemini-1.5-flash-8b", "Gemini 1.5 Flash 8B", AiProviderType.GEMINI, listOf("mini", "fast", "legacy"), ModelSpeedTier.ULTRA_FAST, isLegacy = true),
 
         // Anthropic Claude
         m("claude-opus-4-20250514", "Claude Opus 4", AiProviderType.ANTHROPIC, listOf("reasoning", "coding", "vision"), ModelSpeedTier.HEAVY),
@@ -68,7 +63,6 @@ object AiModelCatalog {
 
         // OpenRouter
         m("openrouter/auto", "OpenRouter Auto Best", AiProviderType.OPENROUTER, listOf("auto", "coding", "reasoning"), ModelSpeedTier.FAST),
-        m("google/gemini-2.5-flash", "OR: Gemini 2.5 Flash", AiProviderType.OPENROUTER, listOf("fast", "vision", "coding"), ModelSpeedTier.ULTRA_FAST),
         m("anthropic/claude-sonnet-4", "OR: Claude Sonnet 4", AiProviderType.OPENROUTER, listOf("coding", "vision"), ModelSpeedTier.FAST),
         m("openai/gpt-4.1-mini", "OR: GPT-4.1 Mini", AiProviderType.OPENROUTER, listOf("fast", "mini"), ModelSpeedTier.ULTRA_FAST),
         m("deepseek/deepseek-r1", "OR: DeepSeek R1", AiProviderType.OPENROUTER, listOf("reasoning", "coding"), ModelSpeedTier.BALANCED),

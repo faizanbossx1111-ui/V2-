@@ -458,11 +458,15 @@ private fun ProviderConfigCard(
                 Text(config.provider.displayName, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (isApplied) {
-                    VgStatusChip(label = "APPLIED", color = palette.statusSuccess)
+                if (config.testSuccess == true) {
+                    VgStatusChip(label = "Verified Live (200 OK)", color = palette.statusSuccess)
+                } else if (config.isTesting) {
+                    VgStatusChip(label = "Verifying…", color = palette.statusInfo)
+                } else if (isApplied) {
+                    VgStatusChip(label = "Selected", color = palette.primary)
                 }
                 VgStatusChip(
-                    label = if (config.apiKey.isNotBlank()) "Key Set" else "No Key",
+                    label = if (config.apiKey.isNotBlank()) "Key Present (Encrypted)" else "No Key",
                     color = if (config.apiKey.isNotBlank()) palette.statusSuccess else palette.statusWarning
                 )
             }

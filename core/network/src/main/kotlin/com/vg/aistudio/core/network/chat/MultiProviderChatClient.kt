@@ -1,5 +1,6 @@
 package com.vg.aistudio.core.network.chat
 
+import com.vg.aistudio.core.network.discovery.AiModelDiscoveryService
 import com.vg.aistudio.core.network.model.AiProviderType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,7 +28,8 @@ sealed interface LiveChatResult {
         val provider: AiProviderType,
         val resolvedModelId: String,
         val latencyMs: Long,
-        val httpCode: Int
+        val httpCode: Int,
+        val fallbackFromModelId: String? = null
     ) : LiveChatResult
 
     data class Failure(
@@ -41,47 +43,75 @@ sealed interface LiveChatResult {
 }
 
 /**
- * Real multi-provider HTTP chat client for Gemini, Anthropic Claude, OpenAI,
- * DeepSeek, OpenRouter, Groq, Mistral, xAI, and Custom OpenAI-compatible gateways.
- * NEVER fabricates mock/canned replies when a request fails.
- * NEVER logs or exposes raw API keys.
+ * Real multi-provider HTTP chat client with dynamic model discovery (TTL cache)
+ * and automatic one-time HTTP 404 fallback retry.
+ * Zero hardcoded gemini-2.5-* aliases, zero mock/canned replies, zero raw key leakage.
  */
 @Singleton
 class MultiProviderChatClient @Inject constructor(
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val discoveryService: AiModelDiscoveryService
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    /**
-     * Resolves friendly profile aliases (auto, helium, neon, carbon, gemini-3.1-flash-live, etc.)
-     * to concrete API model IDs while leaving custom/manual model IDs untouched.
-     */
-    fun resolveEffectiveModelId(provider: AiProviderType, requestedModelId: String): String {
+    private val aliasIds = setOf(
+        "auto", "helium", "everyday", "neon", "carbon", "deeper",
+        "gemini-3.1-flash-live", "gemini-3.8-live", "gemini-3.1-flash"
+    )
+
+    suspend fun resolveEffectiveModelId(
+        provider: AiProviderType,
+        requestedModelId: String,
+        apiKey: String,
+        customBaseUrl: String? = null,
+        excludeIds: Set<String> = emptySet(),
+        forceRefresh: Boolean = false
+    ): String {
         val raw = requestedModelId.trim().ifBlank { "auto" }
-        if (provider != AiProviderType.GEMINI) {
-            return if (raw == "auto") defaultModelFor(provider) else raw
+        val normalized = raw.removePrefix("models/")
+        val isAlias = normalized.lowercase() in aliasIds
+
+        if (!isAlias && normalized.lowercase() !in excludeIds.map { it.lowercase() }) {
+            return normalized
         }
-        return when (raw.lowercase()) {
-            "auto", "helium", "everyday" -> "gemini-2.5-flash"
-            "neon", "carbon", "deeper" -> "gemini-2.5-pro"
-            "gemini-3.1-flash-live" -> "gemini-2.5-flash"
-            "gemini-3.8-live" -> "gemini-2.5-pro"
-            "gemini-3.1-flash" -> "gemini-2.5-flash"
-            else -> raw.removePrefix("models/")
+
+        // Query live cached (or freshly discovered) models from the provider API
+        if (provider != AiProviderType.LOCAL && (apiKey.isNotBlank() || provider == AiProviderType.CUSTOM)) {
+            val liveModels = discoveryService.getCachedOrDiscover(
+                provider = provider,
+                apiKey = apiKey,
+                customBaseUrl = customBaseUrl,
+                forceRefresh = forceRefresh
+            )
+            val picked = discoveryService.pickBestChatModel(
+                provider = provider,
+                discovered = liveModels,
+                preferenceHint = normalized,
+                excludeIds = excludeIds
+            )
+            if (!picked.isNullOrBlank()) {
+                return picked.removePrefix("models/")
+            }
         }
+
+        return defaultModelFor(provider, excludeIds)
     }
 
-    private fun defaultModelFor(provider: AiProviderType): String = when (provider) {
-        AiProviderType.GEMINI -> "gemini-2.5-flash"
-        AiProviderType.ANTHROPIC -> "claude-sonnet-4-20250514"
-        AiProviderType.OPENAI -> "gpt-4.1-mini"
-        AiProviderType.DEEPSEEK -> "deepseek-chat"
-        AiProviderType.OPENROUTER -> "openrouter/auto"
-        AiProviderType.GROQ -> "llama-3.3-70b-versatile"
-        AiProviderType.MISTRAL -> "mistral-small-latest"
-        AiProviderType.XAI -> "grok-3-mini"
-        AiProviderType.CUSTOM -> "default"
-        AiProviderType.LOCAL -> "local"
+    private fun defaultModelFor(provider: AiProviderType, excludeIds: Set<String> = emptySet()): String {
+        val lowerExclude = excludeIds.map { it.lowercase() }.toSet()
+        val candidates = when (provider) {
+            AiProviderType.GEMINI -> listOf("gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro")
+            AiProviderType.ANTHROPIC -> listOf("claude-sonnet-4-20250514", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022")
+            AiProviderType.OPENAI -> listOf("gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini")
+            AiProviderType.DEEPSEEK -> listOf("deepseek-chat", "deepseek-reasoner")
+            AiProviderType.OPENROUTER -> listOf("openrouter/auto")
+            AiProviderType.GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+            AiProviderType.MISTRAL -> listOf("mistral-small-latest", "mistral-large-latest")
+            AiProviderType.XAI -> listOf("grok-3-mini", "grok-3")
+            AiProviderType.CUSTOM -> listOf("default")
+            AiProviderType.LOCAL -> listOf("local")
+        }
+        return candidates.firstOrNull { it.lowercase() !in lowerExclude } ?: candidates.first()
     }
 
     suspend fun sendChat(
@@ -90,15 +120,15 @@ class MultiProviderChatClient @Inject constructor(
         requestedModelId: String,
         systemPrompt: String,
         turns: List<ChatTurn>,
-        customBaseUrl: String? = null
+        customBaseUrl: String? = null,
+        excludeModels: Set<String> = emptySet()
     ): LiveChatResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
-        val resolvedModel = resolveEffectiveModelId(provider, requestedModelId)
 
         if (provider == AiProviderType.LOCAL) {
             return@withContext LiveChatResult.Failure(
                 provider = provider,
-                resolvedModelId = resolvedModel,
+                resolvedModelId = requestedModelId,
                 httpCode = null,
                 message = "Local on-device inference runtime is not loaded. Flash & activate a model in Local Flasher, or switch to a cloud provider."
             )
@@ -107,45 +137,100 @@ class MultiProviderChatClient @Inject constructor(
         if (cleanKey.isEmpty() && provider != AiProviderType.CUSTOM) {
             return@withContext LiveChatResult.Failure(
                 provider = provider,
-                resolvedModelId = resolvedModel,
+                resolvedModelId = requestedModelId,
                 httpCode = null,
                 message = "No API key configured for ${provider.displayName}. Open Settings → AI API Keys, paste your key, and tap Save & Apply."
             )
         }
 
+        val primaryModel = resolveEffectiveModelId(
+            provider = provider,
+            requestedModelId = requestedModelId,
+            apiKey = cleanKey,
+            customBaseUrl = customBaseUrl,
+            excludeIds = excludeModels
+        )
+
+        val firstAttempt = executeSingleTurn(
+            provider = provider,
+            apiKey = cleanKey,
+            resolvedModel = primaryModel,
+            systemPrompt = systemPrompt,
+            turns = turns,
+            customBaseUrl = customBaseUrl
+        )
+
+        // Automatic one-time HTTP 404 fallback using fresh live /models discovery
+        if (firstAttempt is LiveChatResult.Failure && firstAttempt.httpCode == 404) {
+            val failedSet = excludeModels + primaryModel
+            val fallbackModel = resolveEffectiveModelId(
+                provider = provider,
+                requestedModelId = "auto",
+                apiKey = cleanKey,
+                customBaseUrl = customBaseUrl,
+                excludeIds = failedSet,
+                forceRefresh = true
+            )
+            if (!fallbackModel.equals(primaryModel, ignoreCase = true)) {
+                val retryResult = executeSingleTurn(
+                    provider = provider,
+                    apiKey = cleanKey,
+                    resolvedModel = fallbackModel,
+                    systemPrompt = systemPrompt,
+                    turns = turns,
+                    customBaseUrl = customBaseUrl
+                )
+                return@withContext when (retryResult) {
+                    is LiveChatResult.Success -> retryResult.copy(fallbackFromModelId = primaryModel)
+                    is LiveChatResult.Failure -> retryResult
+                }
+            }
+        }
+
+        firstAttempt
+    }
+
+    private fun executeSingleTurn(
+        provider: AiProviderType,
+        apiKey: String,
+        resolvedModel: String,
+        systemPrompt: String,
+        turns: List<ChatTurn>,
+        customBaseUrl: String?
+    ): LiveChatResult {
         val startedAt = System.currentTimeMillis()
         val baseUrl = normalizeBaseUrl(customBaseUrl, provider.defaultBaseUrl)
 
         val request = try {
             when (provider) {
-                AiProviderType.GEMINI -> buildGeminiRequest(baseUrl, resolvedModel, cleanKey, systemPrompt, turns)
-                AiProviderType.ANTHROPIC -> buildAnthropicRequest(baseUrl, resolvedModel, cleanKey, systemPrompt, turns)
-                else -> buildOpenAiCompatRequest(baseUrl, resolvedModel, cleanKey, systemPrompt, turns)
+                AiProviderType.GEMINI -> buildGeminiRequest(baseUrl, resolvedModel, apiKey, systemPrompt, turns)
+                AiProviderType.ANTHROPIC -> buildAnthropicRequest(baseUrl, resolvedModel, apiKey, systemPrompt, turns)
+                else -> buildOpenAiCompatRequest(baseUrl, resolvedModel, apiKey, systemPrompt, turns)
             }
         } catch (ex: Exception) {
-            return@withContext LiveChatResult.Failure(
+            return LiveChatResult.Failure(
                 provider = provider,
                 resolvedModelId = resolvedModel,
                 httpCode = null,
-                message = sanitize("Invalid request configuration: ${ex.message}", cleanKey),
+                message = sanitize("Invalid request configuration: ${ex.message}", apiKey),
                 latencyMs = System.currentTimeMillis() - startedAt
             )
         }
 
-        try {
+        return try {
             okHttpClient.newCall(request).execute().use { resp ->
                 val latency = System.currentTimeMillis() - startedAt
                 val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val snippet = sanitize(rawBody.replace(Regex("\\s+"), " ").take(260), cleanKey)
+                    val snippet = sanitize(rawBody.replace(Regex("\\s+"), " ").take(260), apiKey)
                     val friendly = when (resp.code) {
                         401, 403 -> "HTTP ${resp.code}: Invalid API key or unauthorized for ${provider.displayName}."
-                        404 -> "HTTP 404: Model '$resolvedModel' or endpoint not found on ${provider.displayName}."
+                        404 -> "HTTP 404: Model '$resolvedModel' is unavailable on ${provider.displayName}."
                         429 -> "HTTP 429: Rate limit / quota exceeded on ${provider.displayName}."
                         in 500..599 -> "HTTP ${resp.code}: ${provider.displayName} server error."
                         else -> "HTTP ${resp.code}: Request rejected by ${provider.displayName}."
                     }
-                    return@withContext LiveChatResult.Failure(
+                    return LiveChatResult.Failure(
                         provider = provider,
                         resolvedModelId = resolvedModel,
                         httpCode = resp.code,
@@ -157,12 +242,12 @@ class MultiProviderChatClient @Inject constructor(
 
                 val parsedText = extractReplyText(provider, rawBody)
                 if (parsedText.isNullOrBlank()) {
-                    return@withContext LiveChatResult.Failure(
+                    return LiveChatResult.Failure(
                         provider = provider,
                         resolvedModelId = resolvedModel,
                         httpCode = resp.code,
                         message = "Empty response returned by ${provider.displayName} ($resolvedModel).",
-                        truncatedBody = sanitize(rawBody.take(220), cleanKey).ifBlank { null },
+                        truncatedBody = sanitize(rawBody.take(220), apiKey).ifBlank { null },
                         latencyMs = latency
                     )
                 }
@@ -188,7 +273,7 @@ class MultiProviderChatClient @Inject constructor(
                 provider = provider,
                 resolvedModelId = resolvedModel,
                 httpCode = null,
-                message = sanitize(msg, cleanKey),
+                message = sanitize(msg, apiKey),
                 latencyMs = latency
             )
         }

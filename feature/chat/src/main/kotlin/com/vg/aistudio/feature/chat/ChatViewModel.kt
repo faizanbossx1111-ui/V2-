@@ -45,6 +45,7 @@ data class ChatUiItem(
     val handoffTargets: List<MediaHandoffTarget> = emptyList(),
     val isError: Boolean = false,
     val retryPrompt: String? = null,
+    val failedModelId: String? = null,
     val metaLabel: String? = null
 )
 
@@ -69,13 +70,7 @@ data class ChatState(
     val attachments: List<ChatAttachment> = emptyList(),
     val rawPassThroughEnabled: Boolean = false,
     val lastHandoffNotice: String? = null,
-    val messages: List<ChatUiItem> = listOf(
-        ChatUiItem(
-            id = 1,
-            role = "assistant",
-            content = "VG AI Studio ready. Configure an API key in Settings → AI API Keys for live responses, or tap Mic / Call Mode for hands-free voice."
-        )
-    )
+    val messages: List<ChatUiItem> = emptyList()
 ) {
     companion object {
         val defaultCloudModels: List<ChatModelOption> =
@@ -96,6 +91,7 @@ sealed interface ChatIntent {
     data class UpdateInput(val text: String) : ChatIntent
     data object SendMessage : ChatIntent
     data class RetryMessage(val prompt: String) : ChatIntent
+    data class SwitchModelAndRetry(val prompt: String, val failedModelId: String?) : ChatIntent
     data object ToggleConciseMode : ChatIntent
     data object ToggleJarvisVoice : ChatIntent
     data object StartCallMode : ChatIntent
@@ -139,6 +135,20 @@ class ChatViewModel @Inject constructor(
 
     init {
         activeConfigStore.setConciseMode(_state.value.conciseModeEnabled)
+        val initialProvider = activeConfigStore.activeConfig.value.provider
+        val hasInitialKey = apiKeyFor(initialProvider).isNotBlank() || initialProvider == AiProviderType.CUSTOM
+        val welcomeMsg = if (hasInitialKey) {
+            "Connected vault ready for ${initialProvider.displayName}. Auto Mode will dynamically discover the healthiest available model."
+        } else {
+            "No API key saved yet for ${initialProvider.displayName}. Open Settings → AI API Keys to add your encrypted key."
+        }
+        _state.update {
+            it.copy(
+                messages = listOf(
+                    ChatUiItem(id = 1L, role = "assistant", content = welcomeMsg)
+                )
+            )
+        }
 
         // Single StateFlow source of truth synced with Models Hub & Settings
         viewModelScope.launch {
@@ -248,6 +258,10 @@ class ChatViewModel @Inject constructor(
                 }
             }
             is ChatIntent.RetryMessage -> sendMessage(intent.prompt, fromVoice = false, isRetry = true)
+            is ChatIntent.SwitchModelAndRetry -> {
+                val excluded = listOfNotNull(intent.failedModelId).toSet()
+                sendMessage(intent.prompt, fromVoice = false, isRetry = true, excludeModels = excluded)
+            }
             ChatIntent.SendMessage -> sendMessage(_state.value.inputText, fromVoice = false, isRetry = false)
         }
     }
@@ -284,12 +298,17 @@ class ChatViewModel @Inject constructor(
         AiProviderType.LOCAL -> null
     }.orEmpty()
 
-    private fun sendMessage(rawText: String, fromVoice: Boolean, isRetry: Boolean) {
+    private fun sendMessage(
+        rawText: String,
+        fromVoice: Boolean,
+        isRetry: Boolean,
+        excludeModels: Set<String> = emptySet()
+    ) {
         val currentAttachments = if (isRetry) emptyList() else _state.value.attachments
         val text = rawText.trim()
         if (text.isEmpty() && currentAttachments.isEmpty()) return
 
-        // Deterministic deduplication (skip when user explicitly taps Retry)
+        // Deterministic deduplication (skip when user explicitly taps Retry / Switch Model)
         val fingerprint = "$text|${currentAttachments.joinToString(",") { it.uriString }}"
         val now = System.currentTimeMillis()
         if (!isRetry && fingerprint == lastRequestFingerprint && (now - lastRequestTimestampMs) < 900L) {
@@ -334,7 +353,7 @@ class ChatViewModel @Inject constructor(
 
         val snapshotCfg = activeConfigStore.activeConfig.value
         val provider = snapshotCfg.provider
-        val requestedModelId = snapshotCfg.modelId
+        val requestedModelId = if (excludeModels.isNotEmpty()) "auto" else snapshotCfg.modelId
         val conciseOn = _state.value.conciseModeEnabled
         val effectiveSystemPrompt = buildString {
             append(_state.value.systemPrompt)
@@ -376,19 +395,32 @@ class ChatViewModel @Inject constructor(
                 requestedModelId = requestedModelId,
                 systemPrompt = effectiveSystemPrompt,
                 turns = historyTurns,
-                customBaseUrl = customBaseUrl
+                customBaseUrl = customBaseUrl,
+                excludeModels = excludeModels
             )
 
             when (result) {
                 is LiveChatResult.Success -> {
                     diagnosticsStore.clearErrorsForSource("Chat:${provider.name}")
                     activeConfigStore.updateLatency(provider, result.latencyMs)
+                    if (result.fallbackFromModelId != null || excludeModels.isNotEmpty()) {
+                        activeConfigStore.applyConfig(
+                            provider = result.provider,
+                            modelId = result.resolvedModelId,
+                            displayName = result.resolvedModelId,
+                            baseUrl = customBaseUrl ?: result.provider.defaultBaseUrl,
+                            autoModeEnabled = true,
+                            conciseModeEnabled = conciseOn,
+                            latencyMs = result.latencyMs
+                        )
+                    }
+                    val fallbackNote = result.fallbackFromModelId?.let { " (auto-switched from $it)" }.orEmpty()
                     val replyItem = ChatUiItem(
                         id = System.nanoTime() + 1,
                         role = "assistant",
                         content = result.text,
                         handoffTargets = mediaAnalysis?.recommendedHandoffs.orEmpty(),
-                        metaLabel = "${result.provider.displayName} • ${result.resolvedModelId} • ${result.latencyMs}ms"
+                        metaLabel = "${result.provider.displayName} • ${result.resolvedModelId} • ${result.latencyMs}ms$fallbackNote"
                     )
                     _state.update { it.copy(isSending = false, messages = it.messages + replyItem) }
                     if (fromVoice || _state.value.isCallModeActive || voiceEngine.config.value.autoSpeakReplies) {
@@ -397,7 +429,7 @@ class ChatViewModel @Inject constructor(
                     persistTurn(displayUserText, result.text, fromVoice, provider.displayName, result.resolvedModelId)
                 }
                 is LiveChatResult.Failure -> {
-                    // NO MOCK/FALLBACK REPLIES! Surface exact HTTP status, reason & retry action.
+                    // NO MOCK/FALLBACK REPLIES! Surface exact HTTP status, reason & Switch Model + Retry actions.
                     val codeLabel = result.httpCode?.let { "HTTP $it" } ?: "Network/Config Error"
                     val telemetry = buildString {
                         append("[${result.provider.displayName} • ${result.resolvedModelId} • $codeLabel • ${result.latencyMs}ms] ")
@@ -416,6 +448,7 @@ class ChatViewModel @Inject constructor(
                         content = errorText,
                         isError = true,
                         retryPrompt = displayUserText,
+                        failedModelId = result.resolvedModelId,
                         metaLabel = "${result.provider.displayName} • ${result.resolvedModelId} • $codeLabel"
                     )
                     _state.update { it.copy(isSending = false, messages = it.messages + errorItem) }
