@@ -30,7 +30,7 @@ class VgPluginRegistry @Inject constructor() {
         _plugins.update { list ->
             list.map { entry ->
                 if (entry.id == CorePluginId.GEMINI_API && config.appliedAtMs > 0L) {
-                    val hasCred = config.hasApiKey || entry.hasCredential
+                    val hasCred = entry.hasCredential
                     val nextState = resolvePluginState(
                         id = entry.id,
                         isEnabled = entry.isEnabled,
