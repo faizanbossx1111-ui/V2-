@@ -47,8 +47,11 @@ class AiModelDiscoveryService @Inject constructor(
     private val json: Json
 ) {
     private data class CachedList(val models: List<AiModelInfo>, val timestampMs: Long)
+    private data class CooldownEntry(val untilMs: Long, val error: String, val httpCode: Int?)
     private val discoveryCache = java.util.concurrent.ConcurrentHashMap<AiProviderType, CachedList>()
-    private val cacheTtlMs = 5L * 60L * 1000L
+    private val errorCooldown = java.util.concurrent.ConcurrentHashMap<AiProviderType, CooldownEntry>()
+    private val cacheTtlMs = 10L * 60L * 1000L
+    private val rateLimitCooldownMs = 20L * 1000L
 
     fun getCachedModels(provider: AiProviderType): List<AiModelInfo> {
         val entry = discoveryCache[provider] ?: return emptyList()
@@ -215,20 +218,45 @@ class AiModelDiscoveryService @Inject constructor(
             }
         }
 
+        // Respect short cooldown after HTTP 429/5xx to avoid quota burn on rapid screen opens
+        val activeCooldown = errorCooldown[provider]
+        if (activeCooldown != null && System.currentTimeMillis() < activeCooldown.untilMs) {
+            val secsLeft = ((activeCooldown.untilMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L)
+            return@withContext DiscoveryResult(
+                provider = provider,
+                models = emptyList(),
+                latencyMs = 0L,
+                httpCode = activeCooldown.httpCode,
+                error = "${activeCooldown.error} (cooldown ${secsLeft}s)"
+            )
+        }
+
         val startedAt = System.currentTimeMillis()
         runCatching {
             okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
                 val latency = System.currentTimeMillis() - startedAt
                 if (!response.isSuccessful) {
+                    val retryAfter = response.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+                    val errMsg = describeHttpError(provider, response.code, retryAfter)
+                    if (response.code == 429 || response.code in 500..599) {
+                        val headerSeconds = retryAfter?.toLongOrNull()?.coerceIn(5L, 120L)
+                        val cooldownMs = if (headerSeconds != null) headerSeconds * 1000L else rateLimitCooldownMs
+                        errorCooldown[provider] = CooldownEntry(
+                            untilMs = System.currentTimeMillis() + cooldownMs,
+                            error = errMsg,
+                            httpCode = response.code
+                        )
+                    }
                     return@withContext DiscoveryResult(
                         provider = provider,
                         models = emptyList(),
                         latencyMs = latency,
                         httpCode = response.code,
-                        error = describeHttpError(provider, response.code)
+                        error = errMsg
                     )
                 }
 
+                errorCooldown.remove(provider)
                 val body = response.body?.string().orEmpty()
                 val parsed = runCatching { parseProviderModels(provider, body, latency) }
                     .getOrElse { emptyList() }
@@ -252,14 +280,17 @@ class AiModelDiscoveryService @Inject constructor(
         }
     }
 
-    private fun describeHttpError(provider: AiProviderType, code: Int): String = when (code) {
-        400 -> "HTTP 400: Bad request — verify endpoint path or model parameters."
-        401 -> "HTTP 401: Unauthorized — API key is invalid or revoked for ${provider.displayName}."
-        403 -> "HTTP 403: Forbidden — check API key permissions, region, or billing quota."
-        404 -> "HTTP 404: Endpoint not found — verify Base URL for ${provider.displayName}."
-        429 -> "HTTP 429: Rate limit / quota exceeded — switch model or enable Auto-Mode fallback."
-        in 500..599 -> "HTTP $code: ${provider.displayName} server error — retry shortly."
-        else -> "HTTP $code: Connection rejected by ${provider.displayName}."
+    private fun describeHttpError(provider: AiProviderType, code: Int, retryAfter: String? = null): String {
+        val retryNote = retryAfter?.let { " (Retry-After: ${it}s)" }.orEmpty()
+        return when (code) {
+            400 -> "HTTP 400: Bad request — verify endpoint path or model parameters."
+            401 -> "HTTP 401: Unauthorized — API key is invalid or revoked for ${provider.displayName}."
+            403 -> "HTTP 403: Forbidden — check API key permissions, region, or billing quota."
+            404 -> "HTTP 404: Endpoint not found — verify Base URL for ${provider.displayName}."
+            429 -> "HTTP 429: Rate limit / quota exceeded$retryNote — switch model or wait before retrying."
+            in 500..599 -> "HTTP $code: ${provider.displayName} server error$retryNote — retry shortly."
+            else -> "HTTP $code: Connection rejected by ${provider.displayName}."
+        }
     }
 
     private fun describeException(provider: AiProviderType, ex: Throwable): String = when (ex) {

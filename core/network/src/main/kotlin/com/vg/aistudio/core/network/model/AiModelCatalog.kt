@@ -20,9 +20,7 @@ object AiModelCatalog {
     )
 
     val bundledModels: List<AiModelInfo> = referenceProfiles + listOf(
-        // Google Gemini (fallback catalog; live /models discovery overrides automatically)
-        m("gemini-2.0-flash", "Gemini 2.0 Flash", AiProviderType.GEMINI, listOf("fast", "vision", "coding"), ModelSpeedTier.ULTRA_FAST),
-        m("gemini-2.0-flash-lite", "Gemini 2.0 Flash-Lite", AiProviderType.GEMINI, listOf("fast", "mini"), ModelSpeedTier.ULTRA_FAST),
+        // Google Gemini (live /models discovery overrides automatically with active API models)
         m("gemini-1.5-pro", "Gemini 1.5 Pro", AiProviderType.GEMINI, listOf("vision", "long-context", "legacy"), ModelSpeedTier.BALANCED, isLegacy = true),
         m("gemini-1.5-flash", "Gemini 1.5 Flash", AiProviderType.GEMINI, listOf("fast", "vision", "legacy"), ModelSpeedTier.FAST, isLegacy = true),
 

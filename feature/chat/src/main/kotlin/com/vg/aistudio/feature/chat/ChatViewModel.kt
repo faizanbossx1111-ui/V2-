@@ -483,6 +483,7 @@ class ChatViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        activeResponseJob?.cancel()
         voiceEngine.releaseResources()
         super.onCleared()
     }

@@ -2,20 +2,30 @@ package com.vg.aistudio.core.network.chat
 
 import com.vg.aistudio.core.network.discovery.AiModelDiscoveryService
 import com.vg.aistudio.core.network.model.AiProviderType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.inject.Inject
 import javax.inject.Singleton
 import javax.net.ssl.SSLException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 
 data class ChatTurn(
     val role: String, // "user" or "assistant"
@@ -38,14 +48,17 @@ sealed interface LiveChatResult {
         val httpCode: Int?,
         val message: String,
         val truncatedBody: String? = null,
-        val latencyMs: Long = 0L
+        val latencyMs: Long = 0L,
+        val retryAfterHeader: String? = null
     ) : LiveChatResult
 }
 
 /**
- * Real multi-provider HTTP chat client with dynamic model discovery (TTL cache)
- * and automatic one-time HTTP 404 fallback retry.
- * Zero hardcoded gemini-2.5-* aliases, zero mock/canned replies, zero raw key leakage.
+ * Real multi-provider HTTP chat client with:
+ * - Dynamic /models discovery (10-min TTL cache + 20s 429/5xx cooldown)
+ * - Fast coroutine-linked OkHttp cancellation on new prompt / screen exit
+ * - At most 1 bounded jittered failover on HTTP 404/429/500/502/503/504
+ * - Zero hardcoded legacy 2.0/2.5 model defaults, zero mock/canned replies
  */
 @Singleton
 class MultiProviderChatClient @Inject constructor(
@@ -53,6 +66,7 @@ class MultiProviderChatClient @Inject constructor(
     private val discoveryService: AiModelDiscoveryService
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val retryableCodes = setOf(404, 429, 500, 502, 503, 504)
 
     private val aliasIds = setOf(
         "auto", "helium", "everyday", "neon", "carbon", "deeper",
@@ -100,7 +114,7 @@ class MultiProviderChatClient @Inject constructor(
     private fun defaultModelFor(provider: AiProviderType, excludeIds: Set<String> = emptySet()): String {
         val lowerExclude = excludeIds.map { it.lowercase() }.toSet()
         val candidates = when (provider) {
-            AiProviderType.GEMINI -> listOf("gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro")
+            AiProviderType.GEMINI -> listOf("gemini-3.1-flash", "gemini-3.1-flash-live", "gemini-1.5-flash", "gemini-1.5-pro")
             AiProviderType.ANTHROPIC -> listOf("claude-sonnet-4-20250514", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022")
             AiProviderType.OPENAI -> listOf("gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini")
             AiProviderType.DEEPSEEK -> listOf("deepseek-chat", "deepseek-reasoner")
@@ -160,8 +174,15 @@ class MultiProviderChatClient @Inject constructor(
             customBaseUrl = customBaseUrl
         )
 
-        // Automatic one-time HTTP 404 fallback using fresh live /models discovery
-        if (firstAttempt is LiveChatResult.Failure && firstAttempt.httpCode == 404) {
+        // Bounded one-time failover with jittered backoff on 404 / 429 / 500 / 502 / 503 / 504.
+        // Never loops and never sleeps long on large Retry-After headers.
+        if (firstAttempt is LiveChatResult.Failure && firstAttempt.httpCode in retryableCodes) {
+            val retryAfterSecs = firstAttempt.retryAfterHeader?.toLongOrNull()
+            // If provider explicitly told us to wait > 15s on 429, fail fast instead of burning quota or hanging
+            if (firstAttempt.httpCode == 429 && retryAfterSecs != null && retryAfterSecs > 15L) {
+                return@withContext firstAttempt
+            }
+
             val failedSet = excludeModels + primaryModel
             val fallbackModel = resolveEffectiveModelId(
                 provider = provider,
@@ -169,9 +190,11 @@ class MultiProviderChatClient @Inject constructor(
                 apiKey = cleanKey,
                 customBaseUrl = customBaseUrl,
                 excludeIds = failedSet,
-                forceRefresh = true
+                forceRefresh = firstAttempt.httpCode == 404
             )
             if (!fallbackModel.equals(primaryModel, ignoreCase = true)) {
+                val jitterMs = Random.nextLong(300L, 650L)
+                delay(jitterMs)
                 val retryResult = executeSingleTurn(
                     provider = provider,
                     apiKey = cleanKey,
@@ -190,7 +213,7 @@ class MultiProviderChatClient @Inject constructor(
         firstAttempt
     }
 
-    private fun executeSingleTurn(
+    private suspend fun executeSingleTurn(
         provider: AiProviderType,
         apiKey: String,
         resolvedModel: String,
@@ -218,16 +241,18 @@ class MultiProviderChatClient @Inject constructor(
         }
 
         return try {
-            okHttpClient.newCall(request).execute().use { resp ->
+            awaitResponse(request).use { resp ->
                 val latency = System.currentTimeMillis() - startedAt
                 val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    val retryAfter = resp.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+                    val retryNote = retryAfter?.let { " (Retry-After: ${it}s)" }.orEmpty()
                     val snippet = sanitize(rawBody.replace(Regex("\\s+"), " ").take(260), apiKey)
                     val friendly = when (resp.code) {
                         401, 403 -> "HTTP ${resp.code}: Invalid API key or unauthorized for ${provider.displayName}."
                         404 -> "HTTP 404: Model '$resolvedModel' is unavailable on ${provider.displayName}."
-                        429 -> "HTTP 429: Rate limit / quota exceeded on ${provider.displayName}."
-                        in 500..599 -> "HTTP ${resp.code}: ${provider.displayName} server error."
+                        429 -> "HTTP 429: Rate limit / quota exceeded on ${provider.displayName}$retryNote."
+                        in 500..599 -> "HTTP ${resp.code}: ${provider.displayName} server error$retryNote."
                         else -> "HTTP ${resp.code}: Request rejected by ${provider.displayName}."
                     }
                     return LiveChatResult.Failure(
@@ -236,7 +261,8 @@ class MultiProviderChatClient @Inject constructor(
                         httpCode = resp.code,
                         message = friendly,
                         truncatedBody = snippet.ifBlank { null },
-                        latencyMs = latency
+                        latencyMs = latency,
+                        retryAfterHeader = retryAfter
                     )
                 }
 
@@ -260,6 +286,8 @@ class MultiProviderChatClient @Inject constructor(
                     httpCode = resp.code
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (ex: Throwable) {
             val latency = System.currentTimeMillis() - startedAt
             val msg = when (ex) {
@@ -278,6 +306,23 @@ class MultiProviderChatClient @Inject constructor(
             )
         }
     }
+
+    private suspend fun awaitResponse(request: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = okHttpClient.newCall(request)
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            })
+        }
 
     private fun buildGeminiRequest(
         baseUrl: String,
