@@ -392,7 +392,10 @@ private fun PluginCard(
         PluginConnectionState.AVAILABLE -> palette.textMuted
     }
 
-    LiquidGlassCard(borderColor = stateColor.copy(alpha = 0.45f)) {
+    LiquidGlassCard(
+        modifier = Modifier.clickable { onConfigure() },
+        borderColor = stateColor.copy(alpha = 0.45f)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -434,16 +437,13 @@ private fun PluginCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             VgStatusChip(label = resolvedState.label, color = stateColor)
-            if (entry.isEnabled) {
-                VgStatusChip(label = "Enabled", color = palette.statusSuccess)
-            }
             entry.lastLatencyMs?.let {
                 if (resolvedState == PluginConnectionState.CONNECTED) {
                     VgStatusChip(label = "${it}ms", color = palette.statusSuccess)
                 }
             }
             entry.capabilities.forEach { cap ->
-                VgStatusChip(label = cap, color = palette.primary)
+                VgStatusChip(label = cap, color = palette.statusInfo)
             }
         }
 
@@ -481,9 +481,18 @@ private fun PluginCard(
 
         Spacer(modifier = Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            val configureLabel = if (
+                resolvedState == PluginConnectionState.NEEDS_CONFIG ||
+                resolvedState == PluginConnectionState.DISABLED ||
+                resolvedState == PluginConnectionState.AVAILABLE
+            ) {
+                " Connect"
+            } else {
+                " Config"
+            }
             OutlinedButton(onClick = onConfigure, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
-                Text(" Config")
+                Text(configureLabel)
             }
             OutlinedButton(onClick = onTest, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -575,11 +584,19 @@ private fun ConfigurePluginDialog(
 
 /**
  * Opens an OAuth/setup URL in Chrome Custom Tab when Chrome is installed,
- * falling back cleanly to the default system browser on API 24–36+.
+ * normalizing missing schemes and falling back cleanly to the default system browser on API 24–36+.
  */
 private fun openUrlInChromeOrBrowser(context: Context, url: String) {
-    val cleanUrl = url.trim().ifBlank { "https://www.google.com/" }
-    val uri = Uri.parse(cleanUrl)
+    val trimmed = url.trim().ifBlank { "https://www.google.com/" }
+    val normalized = when {
+        trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+        trimmed.contains("://") -> {
+            Toast.makeText(context, "Unsupported URL scheme for browser handoff.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        else -> "https://$trimmed"
+    }
+    val uri = Uri.parse(normalized)
     val customTabIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         setPackage("com.android.chrome")
@@ -604,7 +621,7 @@ private fun openUrlInChromeOrBrowser(context: Context, url: String) {
             .onFailure {
                 Toast.makeText(
                     context,
-                    "No browser app found to open $cleanUrl",
+                    "No browser app found to open $normalized",
                     Toast.LENGTH_SHORT
                 ).show()
             }
