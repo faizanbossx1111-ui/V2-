@@ -190,22 +190,20 @@ class TerminalViewModel @Inject constructor(
                         _state.update { it.copy(history = it.history + out.map { line -> "$stepPrefix$line" }) }
                     }
                     ExecutionBridge.TERMUX -> {
-                        val launched = engine.launchTermuxCommand(cmd)
-                        val msg = if (launched) {
-                            "Dispatched to Termux RUN_COMMAND bridge: $cmd"
-                        } else {
-                            diagnosticsStore.recordError("Terminal", "Termux not installed or RUN_COMMAND permission missing.")
-                            "Termux not installed or RUN_COMMAND permission needed — fallback to Standard Tier 1."
+                        val dispatch = engine.launchTermuxCommand(cmd)
+                        if (!dispatch.success) {
+                            diagnosticsStore.recordError("Terminal", dispatch.message)
                         }
-                        _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
+                        _state.update { it.copy(history = it.history + "$stepPrefix${dispatch.message}") }
                     }
                     ExecutionBridge.SHIZUKU -> {
                         val caps = _state.value.capabilities
                         val msg = if (caps.shizukuInstalled) {
-                            "[Shizuku Tier 2] Dispatched elevated ADB command (authorize in Shizuku app if prompted): $cmd"
+                            "[Shizuku Tier 2] Dispatched elevated ADB command: $cmd"
                         } else {
-                            diagnosticsStore.recordError("Terminal", "Shizuku binder unavailable on this device.")
-                            "[Fallback → Tier 1] Shizuku binder unavailable on this device."
+                            val err = "[Blocked • SH] Shizuku binder unavailable on this device."
+                            diagnosticsStore.recordError("Terminal", err)
+                            err
                         }
                         _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
                     }
@@ -214,8 +212,9 @@ class TerminalViewModel @Inject constructor(
                         val msg = if (caps.rootBinaryFound) {
                             "[Root Tier 3 • ${caps.rootFlavor}] Guardrail cleared for: $cmd"
                         } else {
-                            diagnosticsStore.recordError("Terminal", "Root binary not found or access denied.")
-                            "[Fallback → Tier 1] Root binary not found / access denied."
+                            val err = "[Blocked • RT] Root binary not found or access denied."
+                            diagnosticsStore.recordError("Terminal", err)
+                            err
                         }
                         _state.update { it.copy(history = it.history + "$stepPrefix$msg") }
                     }

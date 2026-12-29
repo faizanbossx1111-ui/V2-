@@ -97,9 +97,13 @@ class TerminalExecutionEngine @Inject constructor(
         }
     }
 
-    fun launchTermuxCommand(command: String): Boolean {
-        if (!isPackageInstalled("com.termux")) return false
-        return runCatching {
+    data class TermuxDispatchResult(val success: Boolean, val message: String)
+
+    fun launchTermuxCommand(command: String): TermuxDispatchResult {
+        if (!isPackageInstalled("com.termux")) {
+            return TermuxDispatchResult(false, "Termux (com.termux) is not installed on this device.")
+        }
+        return try {
             val intent = Intent().apply {
                 setClassName("com.termux", "com.termux.app.RunCommandService")
                 action = "com.termux.RUN_COMMAND"
@@ -109,8 +113,18 @@ class TerminalExecutionEngine @Inject constructor(
                 putExtra("com.termux.RUN_COMMAND_BACKGROUND", false)
             }
             context.startService(intent)
-            true
-        }.getOrDefault(false)
+            TermuxDispatchResult(true, "Dispatched directly to Termux RUN_COMMAND bridge: $command")
+        } catch (_: SecurityException) {
+            TermuxDispatchResult(
+                false,
+                "Termux blocked external command: grant RUN_COMMAND permission and set 'allow-external-apps=true' in ~/.termux/termux.properties."
+            )
+        } catch (ex: Exception) {
+            TermuxDispatchResult(
+                false,
+                "Termux dispatch failed (${ex.javaClass.simpleName}): ${ex.message ?: "open Termux once and retry"}"
+            )
+        }
     }
 
     private fun isPackageInstalled(pkg: String): Boolean {

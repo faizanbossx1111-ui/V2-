@@ -132,7 +132,29 @@ fun ActionsScreen(
 
         state.statusBanner?.let { banner ->
             item {
-                Text(text = banner, style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = banner,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.accent,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = viewModel::dismissStatusBanner,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Dismiss status",
+                            tint = palette.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
         }
 

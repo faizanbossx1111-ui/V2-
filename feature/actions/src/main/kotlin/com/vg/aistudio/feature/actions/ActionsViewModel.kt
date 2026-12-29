@@ -175,7 +175,7 @@ class ActionsViewModel @Inject constructor(
                 sha256Checksum = sha,
                 localPath = File(context.filesDir, "exports/app-debug.apk").absolutePath,
                 applicationId = "com.vg.aistudio.debug",
-                versionName = "1.0.0-part1",
+                versionName = "1.0.0",
                 versionCode = 1,
                 buildTimestampLabel = builtAt,
                 downloadUrl = "https://github.com/faizanbossx1111-ui/V2-/releases/download/v1.0.0-debug/app-debug.apk"
@@ -191,6 +191,10 @@ class ActionsViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    fun dismissStatusBanner() {
+        _state.update { it.copy(statusBanner = null) }
     }
 
     fun triggerAutoFix() {
@@ -215,7 +219,7 @@ class ActionsViewModel @Inject constructor(
                 _state.update {
                     it.copy(
                         autoFixRetryCount = maxRetries,
-                        statusBanner = "UNFIXABLE: Identical error persisted after patch attempt (${error.fileName}:${error.lineNumber}). Stopped to prevent infinite loop."
+                        statusBanner = "UNFIXABLE: Identical error persisted (${error.fileName}:${error.lineNumber}). Stopped to prevent infinite loop."
                     )
                 }
                 emitLog(
@@ -228,21 +232,19 @@ class ActionsViewModel @Inject constructor(
                 return@launch
             }
 
-            _state.update {
-                it.copy(
-                    autoFixRetryCount = nextRetry,
-                    statusBanner = "Auto-Fix #$nextRetry/$maxRetries: Sending ${error.fileName}:${error.lineNumber} to AI Router..."
-                )
-            }
             emitLog(
                 source = "AI_ROUTER",
                 taskName = ":autofix:review$nextRetry",
                 level = "WARN",
                 category = ConsoleFilter.CODE,
-                message = "Queued ${error.fileName}:${error.lineNumber} (${error.message}) for diagnostic review — no file patch claimed until verified by rebuild."
+                message = "Queued ${error.fileName}:${error.lineNumber} (${error.message}) for diagnostic review — no auto-build started."
             )
-            delay(300)
-            runSamplePipeline(simulateError = false)
+            _state.update {
+                it.copy(
+                    autoFixRetryCount = nextRetry,
+                    statusBanner = "Diagnostics prepared (#$nextRetry/$maxRetries) for ${error.fileName}:${error.lineNumber}. Tap 'Run Build' explicitly when ready."
+                )
+            }
         }
     }
 
@@ -287,7 +289,7 @@ class ActionsViewModel @Inject constructor(
     }
 
     fun openArtifactInBrowser(artifact: BuildArtifact) {
-        val url = artifact.downloadUrl.ifBlank { "https://github.com/faizanbossx1111-ui/VG-coating-advance/actions" }
+        val url = artifact.downloadUrl.ifBlank { "https://github.com/faizanbossx1111-ui/V2-/actions" }
         val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -311,7 +313,7 @@ class ActionsViewModel @Inject constructor(
     }
 
     fun installArtifactApk(artifact: BuildArtifact) {
-        // Guard REQUEST_INSTALL_PACKAGES on API 26+ before attempting APK install
+        // 1. Guard REQUEST_INSTALL_PACKAGES on API 26+ before attempting APK install
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             val canInstall = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
             if (!canInstall) {
@@ -335,16 +337,42 @@ class ActionsViewModel @Inject constructor(
             }
         }
 
+        // 2. Validate local APK existence, non-zero size, and package archive readability
         val apkFile = File(artifact.localPath)
         if (!apkFile.exists()) {
             _state.update {
-                it.copy(statusBanner = "APK not downloaded locally yet at ${apkFile.name}. Use Download Link or Open in Browser to fetch fresh build (${artifact.sha256Checksum.take(10)}…).")
+                it.copy(statusBanner = "APK not downloaded locally at ${apkFile.name}. Use Browser / Download Link to fetch the fresh build (${artifact.sha256Checksum.take(10)}…).")
+            }
+            return
+        }
+        if (apkFile.length() <= 0L) {
+            _state.update {
+                it.copy(statusBanner = "APK file is empty (0 bytes) — re-download fresh build before installing.")
+            }
+            return
+        }
+        val archiveInfo = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+        }.getOrNull()
+        if (archiveInfo == null) {
+            _state.update {
+                it.copy(statusBanner = "Corrupt or unreadable APK archive (${apkFile.name}). Re-download and verify SHA-256.")
             }
             return
         }
 
         _state.update {
-            it.copy(statusBanner = "Install permission verified. Ready to install ${apkFile.name} (SHA-256: ${artifact.sha256Checksum.take(12)}…).")
+            it.copy(
+                statusBanner = "Verified APK: ${archiveInfo.packageName} v${archiveInfo.versionName ?: artifact.versionName} (${apkFile.length() / (1024 * 1024)} MB). Ready for system installer."
+            )
         }
     }
 
